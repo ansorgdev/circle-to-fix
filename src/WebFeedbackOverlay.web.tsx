@@ -434,6 +434,13 @@ export function WebFeedbackOverlay({
     [activeStroke, strokes]
   );
 
+  const dockAtTop = useMemo(() => {
+    if (typeof window === 'undefined' || strokes.length === 0) return false;
+    const b = computeBounds(strokes);
+    if (!b) return false;
+    return b.y + b.height > window.innerHeight * 0.68;
+  }, [strokes]);
+
   if (!enabled || typeof window === 'undefined') {
     return null;
   }
@@ -539,24 +546,23 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            bottom: 28,
+            ...(dockAtTop ? { top: 20 } : { bottom: 24 }),
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
             flexWrap: 'wrap',
             alignItems: 'center',
-            justifyContent: 'flex-end',
             gap: 8,
             backgroundColor: 'rgba(14, 14, 18, 0.96)',
             border: '1px solid rgba(255, 255, 255, 0.2)',
             borderRadius: 16,
-            padding: '12px 14px',
+            padding: '10px 12px',
             boxShadow:
               '0 20px 56px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 45, 85, 0.22)',
             backdropFilter: 'blur(18px)',
             pointerEvents: 'auto',
             fontFamily: 'system-ui, -apple-system, sans-serif',
-            width: 'min(640px, calc(100vw - 24px))',
+            width: 'min(620px, calc(100vw - 24px))',
             boxSizing: 'border-box',
           }}
         >
@@ -574,75 +580,85 @@ export function WebFeedbackOverlay({
                 clearAll();
               }
             }}
-            placeholder="What should change? (Enter to save, Esc to cancel)"
+            placeholder="What should change?"
             disabled={saving}
             style={{
-              flex: '1 1 260px',
+              flex: '1 1 240px',
               minWidth: 0,
               backgroundColor: 'rgba(255, 255, 255, 0.09)',
               color: '#FFFFFF',
               border: '1px solid rgba(255, 255, 255, 0.18)',
               borderRadius: 10,
-              padding: '10px 14px',
-              fontSize: 14.5,
+              padding: '9px 13px',
+              fontSize: 14,
               outline: 'none',
             }}
           />
-          <button
-            type="button"
-            onClick={() => setStrokes((prev) => prev.slice(0, -1))}
-            disabled={saving}
+          <div
             style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.1)',
-              color: '#F4F4F5',
-              border: 'none',
-              borderRadius: 10,
-              padding: '10px 14px',
-              fontSize: 13.5,
-              fontWeight: 600,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              marginLeft: 'auto',
+              flexShrink: 0,
             }}
           >
-            Undo
-          </button>
-          <button
-            type="button"
-            onClick={clearAll}
-            disabled={saving}
-            style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.1)',
-              color: '#F4F4F5',
-              border: 'none',
-              borderRadius: 10,
-              padding: '10px 14px',
-              fontSize: 13.5,
-              fontWeight: 600,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            style={{
-              backgroundColor: '#FF2D55',
-              color: '#FFFFFF',
-              border: 'none',
-              borderRadius: 10,
-              padding: '10px 18px',
-              fontSize: 13.5,
-              fontWeight: 700,
-              cursor: saving ? 'wait' : 'pointer',
-              opacity: saving ? 0.7 : 1,
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {saving ? 'Saving…' : 'Save'}
-          </button>
+            <button
+              type="button"
+              onClick={() => setStrokes((prev) => prev.slice(0, -1))}
+              disabled={saving}
+              style={{
+                backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                color: '#F4F4F5',
+                border: 'none',
+                borderRadius: 10,
+                padding: '9px 13px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              onClick={clearAll}
+              disabled={saving}
+              style={{
+                backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                color: '#F4F4F5',
+                border: 'none',
+                borderRadius: 10,
+                padding: '9px 13px',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={saving}
+              style={{
+                backgroundColor: '#FF2D55',
+                color: '#FFFFFF',
+                border: 'none',
+                borderRadius: 10,
+                padding: '9px 16px',
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: saving ? 'wait' : 'pointer',
+                opacity: saving ? 0.7 : 1,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -651,7 +667,7 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            bottom: hasStrokes ? 98 : 28,
+            bottom: hasStrokes && !dockAtTop ? 98 : 28,
             left: '50%',
             transform: 'translateX(-50%)',
             backgroundColor:
