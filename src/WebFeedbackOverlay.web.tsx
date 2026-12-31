@@ -334,7 +334,18 @@ export function WebFeedbackOverlay({
     try {
       const bounds = computeBounds(strokes);
       const elementsUnderCircle = bounds ? collectElementsInBounds(bounds) : [];
-      const imageDataUrl = await captureAnnotatedPng(strokes);
+
+      let imageDataUrl: string | null = null;
+      let captureError: string | null = null;
+      try {
+        imageDataUrl = await captureAnnotatedPng(strokes);
+      } catch (captureErr) {
+        captureError =
+          captureErr instanceof Error
+            ? captureErr.message
+            : 'Failed to capture screenshot';
+        console.warn('[circle-to-fix] Screenshot capture failed, saving metadata only:', captureError);
+      }
 
       let appState: Record<string, unknown> | null = null;
       if (getAppState) {
@@ -352,6 +363,7 @@ export function WebFeedbackOverlay({
 
       const payload = {
         imageDataUrl,
+        captureError,
         note: note.trim(),
         bounds,
         strokeCount: strokes.length,
@@ -377,20 +389,25 @@ export function WebFeedbackOverlay({
       const result = (await resp.json()) as {
         ok: boolean;
         id?: string;
-        imageFile?: string;
+        imageFile?: string | null;
       };
       if (!result.ok) {
         throw new Error('Feedback server rejected payload');
       }
 
       clearAll();
-      showToast('ok', `Saved #${result.id ?? '?'} to .feedback/`);
+      showToast(
+        'ok',
+        captureError
+          ? `Saved #${result.id ?? '?'} to .feedback/ (metadata only — screenshot failed)`
+          : `Saved #${result.id ?? '?'} to .feedback/`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save';
       showToast(
         'err',
         msg.toLowerCase().includes('fetch')
-          ? 'Feedback server not running — start scripts/feedback-server.mjs'
+          ? 'Feedback server not running — run: npx circle-to-fix'
           : `Save failed: ${msg}`
       );
     } finally {

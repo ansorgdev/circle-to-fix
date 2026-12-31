@@ -34,6 +34,7 @@ export interface FeedbackRecord {
   viewport: FeedbackViewport | null;
   url: string | null;
   appState: Record<string, unknown> | null;
+  captureError?: string | null;
 }
 
 export interface WebFeedbackOverlayProps {

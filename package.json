@@ -4,27 +4,58 @@
   "description": "Hold Shift, circle any UI element, type a note, and hand your AI coding agent an annotated PNG + DOM metadata.",
   "license": "MIT",
   "type": "module",
-  "main": "src/index.ts",
-  "types": "src/index.ts",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "browser": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.mjs",
+        "require": "./dist/index.cjs"
+      },
+      "react-native": {
+        "types": "./dist/native.d.ts",
+        "import": "./dist/native.mjs",
+        "require": "./dist/native.cjs"
+      },
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./native": {
+      "types": "./dist/native.d.ts",
+      "import": "./dist/native.mjs",
+      "require": "./dist/native.cjs"
+    }
+  },
+  "bin": {
+    "circle-to-fix": "./scripts/feedback-server.mjs",
+    "circle-to-fix-dev": "./scripts/dev-web-feedback.mjs"
+  },
   "files": [
-    "src",
+    "dist",
     "scripts",
     "LICENSE",
     "README.md"
   ],
   "scripts": {
+    "build": "tsup",
     "feedback": "node scripts/feedback-server.mjs",
     "dev:feedback": "node scripts/dev-web-feedback.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "dependencies": {
+    "modern-screenshot": "^4.6.0"
   },
   "peerDependencies": {
-    "modern-screenshot": ">=4.0.0",
     "react": ">=18.0.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
-    "modern-screenshot": "^4.6.0",
     "react": "^19.0.0",
+    "tsup": "^8.4.0",
     "typescript": "^5.8.0"
   }
 }

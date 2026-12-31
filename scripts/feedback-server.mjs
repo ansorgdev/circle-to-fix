@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -150,6 +151,9 @@ const server = http.createServer(async (req, res) => {
         viewport: data.viewport ?? null,
         url: typeof data.url === 'string' ? data.url : null,
         appState: data.appState ?? null,
+        ...(typeof data.captureError === 'string' && data.captureError
+          ? { captureError: data.captureError }
+          : {}),
       };
 
       fs.writeFileSync(metaPath, JSON.stringify(record, null, 2) + '\n', 'utf8');

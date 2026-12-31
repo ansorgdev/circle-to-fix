@@ -2,36 +2,31 @@
 
 Hold **Shift** (or **Alt**), circle anything in your running web app, type a short note, and hit **Enter**. **Circle to Fix** captures an annotated PNG screenshot plus the DOM elements under your circle and saves them locally to `.feedback/` so your AI coding agent (T3 Code, Claude Code, Cursor, etc.) can see *exactly* what to fix.
 
-Works out of the box with **Expo / React Native Web** (with native `.tsx` no-op stubs so iOS & Android builds stay untouched) and **plain React** (Vite, Next.js, etc.).
+Works out of the box with **Expo / React Native Web** (conditional package exports resolve to zero-overhead no-op stubs on iOS & Android) and **plain React** (Vite, Next.js, etc.).
 
 ### What's included
 
 - **`WebFeedbackOverlay`** — Dev-only Shift-to-circle freehand SVG overlay that renders an annotated PNG via `modern-screenshot`, samples DOM elements under your circle (`role`, `aria-label`, `data-testid`, text, bounding rects), and POSTs to the local receiver.
 - **`WebDeviceFrame`** — Optional desktop phone/tablet device frame (iPhone, Compact, Android, Tablet, Full) with portrait/landscape rotation and automatic shortcut forwarding into the framed iframe.
-- **`scripts/feedback-server.mjs`** — Zero-dependency Node HTTP server on `127.0.0.1:4545` that writes numbered PNG + JSON pairs, `latest.json`, and `index.json` into `.feedback/`.
-- **`scripts/dev-web-feedback.mjs`** — Optional launcher that runs the feedback receiver alongside your dev server (`npx expo start --web` by default, or any custom command after `--`).
+- **`circle-to-fix` CLI (`scripts/feedback-server.mjs`)** — Zero-dependency Node HTTP server on `127.0.0.1:4545` that writes numbered PNG + JSON pairs, `latest.json`, and `index.json` into `.feedback/`.
+- **`circle-to-fix-dev` CLI (`scripts/dev-web-feedback.mjs`)** — Optional launcher that runs the feedback receiver alongside your dev server (`npx expo start --web` by default, or any custom command after `--`).
 
 ---
 
 ## 3-Step Quickstart
 
-### 1. Copy the files & install `modern-screenshot`
-
-Copy `src/` (into e.g. `src/components/dev/`) and `scripts/` into your project, then install the single browser dependency:
+### 1. Install
 
 ```bash
-npm install -D modern-screenshot
+npm install -D circle-to-fix
 ```
 
 Add `.feedback/` to your `.gitignore` so local captures stay out of git.
 
 ### 2. Mount the overlay (and optional device frame) at your app root
 
-**Expo / React Native Web** (Metro automatically picks `.web.tsx` on web and the no-op `.tsx` on native):
-
 ```tsx
-import { WebDeviceFrame } from './components/dev/WebDeviceFrame';
-import { WebFeedbackOverlay } from './components/dev/WebFeedbackOverlay';
+import { WebDeviceFrame, WebFeedbackOverlay } from 'circle-to-fix';
 
 export default function App() {
   return (
@@ -48,21 +43,19 @@ export default function App() {
 }
 ```
 
-> **Plain React (Vite / Next.js):** Import directly from `./WebDeviceFrame.web` and `./WebFeedbackOverlay.web`.
-
 ### 3. Start the receiver & circle something
 
 Run the feedback server alongside your app:
 
 ```bash
-# Expo Web + feedback receiver together:
-node scripts/dev-web-feedback.mjs
+# Run the feedback receiver on its own:
+npx circle-to-fix
 
-# Or with Vite / Next.js / any custom dev command:
-node scripts/dev-web-feedback.mjs -- npm run dev
+# Or Expo Web + feedback receiver together:
+npx circle-to-fix-dev
 
-# Or run the feedback receiver on its own:
-node scripts/feedback-server.mjs
+# Or Vite / Next.js / any custom dev command + feedback receiver:
+npx circle-to-fix-dev -- npm run dev
 ```
 
 In your browser:
@@ -103,10 +96,17 @@ To batch multiple fixes, circle several issues in a row and tell your agent to p
 | `enabled` | `boolean` | Dev mode only | Override whether the device frame shell is active. |
 | `storageKey` | `string` | `'@circle_to_fix_device_frame_v1'` | `localStorage` key for persisting preset & orientation. |
 
-### Environment Variables (`scripts/feedback-server.mjs`)
+### Environment Variables
 
-- `FEEDBACK_PORT` — Port to listen on (default: `4545`).
+- `FEEDBACK_PORT` — Port for `circle-to-fix` to listen on (default: `4545`).
 - `FEEDBACK_DIR` — Output directory (default: `<cwd>/.feedback`).
+
+---
+
+## Known Limitations
+
+- Screenshots are captured client-side using [`modern-screenshot`](https://github.com/qq15725/modern-screenshot) so there is zero browser permission prompt. Cross-origin images without CORS headers, cross-origin iframes, or WebGL `<canvas>` elements without `preserveDrawingBuffer: true` may render blank in the PNG.
+- If screenshot capture fails on a page, **Circle to Fix** falls back gracefully and still saves your note, circle bounds, DOM elements, and `appState` to `.feedback/` (with `captureError` recorded in the JSON).
 
 ---
 
