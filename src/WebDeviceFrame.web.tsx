@@ -143,7 +143,7 @@ export function WebDeviceFrame({
 
   const preset = PRESETS.find((p) => p.id === frameState.presetId) ?? PRESETS[0];
 
-  // Full desktop mode: render app normally + compact floating switcher in bottom-left
+  // Full desktop mode: render app normally + bottom-center switcher pill
   if (preset.id === 'full') {
     return (
       <>
@@ -152,102 +152,20 @@ export function WebDeviceFrame({
           data-feedback-ignore="true"
           style={{
             position: 'fixed',
-            bottom: 24,
+            bottom: 20,
             left: '50%',
             transform: 'translateX(-50%)',
             zIndex: 99990,
             display: 'flex',
             alignItems: 'center',
             gap: 4,
-            padding: '6px 8px',
+            padding: 5,
             borderRadius: 999,
             backgroundColor: 'rgba(14, 14, 18, 0.92)',
-            border: '1px solid rgba(255, 255, 255, 0.18)',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
             boxShadow: '0 14px 36px rgba(0, 0, 0, 0.52)',
             backdropFilter: 'blur(14px)',
             fontFamily: 'system-ui, -apple-system, sans-serif',
-          }}
-        >
-          {PRESETS.map((p) => {
-            const active = p.id === frameState.presetId;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setFrameState((prev) => ({ ...prev, presetId: p.id }))}
-                style={{
-                  backgroundColor: active ? 'rgba(255, 255, 255, 0.18)' : 'transparent',
-                  color: active ? '#FFFFFF' : '#A1A1AA',
-                  border: 'none',
-                  borderRadius: 999,
-                  padding: '6px 13px',
-                  fontSize: 13,
-                  fontWeight: active ? 700 : 500,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
-      </>
-    );
-  }
-
-  const frameW = frameState.landscape ? preset.height : preset.width;
-  const frameH = frameState.landscape ? preset.width : preset.height;
-  const bezelPad = 12;
-  const toolbarH = 62;
-  const availW = Math.max(240, winSize.w - 48);
-  const availH = Math.max(240, winSize.h - toolbarH - 32);
-  // Allow modest scale-up (up to 1.25x) on large monitors so phones stay legible
-  const scale = Math.min(
-    1.25,
-    availW / (frameW + bezelPad * 2),
-    availH / (frameH + bezelPad * 2)
-  );
-  const smooth = 'cubic-bezier(0.22, 1, 0.36, 1)';
-
-  return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        backgroundColor: '#0A0A0D',
-        backgroundImage:
-          'radial-gradient(circle at 50% 0%, rgba(255,255,255,0.06), transparent 60%)',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'flex-start',
-        overflow: 'hidden',
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-      }}
-    >
-      {/* Top Dev Viewport Toolbar */}
-      <div
-        style={{
-          height: toolbarH,
-          width: '100%',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 8,
-          padding: '0 16px',
-          flexShrink: 0,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: 4,
-            borderRadius: 999,
-            backgroundColor: 'rgba(255, 255, 255, 0.06)',
-            border: '1px solid rgba(255, 255, 255, 0.10)',
           }}
         >
           {PRESETS.map((p) => {
@@ -267,6 +185,7 @@ export function WebDeviceFrame({
                   fontWeight: active ? 700 : 500,
                   cursor: 'pointer',
                   whiteSpace: 'nowrap',
+                  transition: 'background-color 160ms ease, color 160ms ease',
                 }}
               >
                 {p.label}
@@ -274,44 +193,42 @@ export function WebDeviceFrame({
             );
           })}
         </div>
+      </>
+    );
+  }
 
-        <button
-          type="button"
-          onClick={() =>
-            setFrameState((prev) => ({ ...prev, landscape: !prev.landscape }))
-          }
-          title={
-            frameState.landscape ? 'Switch to portrait' : 'Switch to landscape'
-          }
-          style={{
-            backgroundColor: 'rgba(255, 255, 255, 0.08)',
-            color: '#F4F4F5',
-            border: '1px solid rgba(255, 255, 255, 0.12)',
-            borderRadius: 999,
-            padding: '7px 14px',
-            fontSize: 13,
-            fontWeight: 600,
-            cursor: 'pointer',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {frameState.landscape ? 'Portrait ↻' : 'Landscape ↻'}
-        </button>
+  const frameW = frameState.landscape ? preset.height : preset.width;
+  const frameH = frameState.landscape ? preset.width : preset.height;
+  const bezelPad = 12;
+  const bottomBarSpace = 84;
+  const availW = Math.max(240, winSize.w - 48);
+  const availH = Math.max(240, winSize.h - bottomBarSpace - 36);
+  // Allow modest scale-up (up to 1.25x) on large monitors so phones stay legible
+  const scale = Math.min(
+    1.25,
+    availW / (frameW + bezelPad * 2),
+    availH / (frameH + bezelPad * 2)
+  );
+  const smooth = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
-        <span
-          style={{
-            color: '#71717A',
-            fontSize: 13,
-            fontVariantNumeric: 'tabular-nums',
-            paddingLeft: 4,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {frameW} × {frameH}
-          {Math.abs(scale - 1) > 0.01 ? ` · ${Math.round(scale * 100)}%` : ''}
-        </span>
-      </div>
-
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        backgroundColor: '#070709',
+        backgroundImage:
+          'radial-gradient(900px 420px at 50% -60px, rgba(255, 45, 85, 0.10), transparent 70%), radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px)',
+        backgroundSize: 'auto, 24px 24px',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingBottom: bottomBarSpace - 16,
+        overflow: 'hidden',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+      }}
+    >
       {/* Centered Device Bezel */}
       <div
         style={{
@@ -332,10 +249,11 @@ export function WebDeviceFrame({
             border: '1px solid rgba(255, 255, 255, 0.16)',
             boxShadow:
               '0 28px 80px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
-            transform: `scale(${scale})`,
+            transform: `scale(${iframeLoaded ? scale : scale * 0.96})`,
+            opacity: iframeLoaded ? 1 : 0.72,
             transformOrigin: 'center center',
             boxSizing: 'border-box',
-            transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, transform 240ms ${smooth}`,
+            transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, transform 240ms ${smooth}, opacity 200ms ease`,
           }}
         >
           <iframe
@@ -348,12 +266,111 @@ export function WebDeviceFrame({
               height: frameH,
               border: 'none',
               borderRadius: preset.radius,
-              backgroundColor: '#09090B',
+              backgroundColor: '#070709',
               display: 'block',
               opacity: iframeLoaded ? 1 : 0,
               transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, opacity 180ms ease`,
             }}
           />
+        </div>
+      </div>
+
+      {/* Bottom Viewport Switcher — anchored in the exact same position as Full mode */}
+      <div
+        style={{
+          position: 'fixed',
+          bottom: 20,
+          left: '50%',
+          transform: 'translateX(-50%)',
+          zIndex: 99990,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          maxWidth: 'calc(100vw - 24px)',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: 5,
+            borderRadius: 999,
+            backgroundColor: 'rgba(14, 14, 18, 0.92)',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
+            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.52)',
+            backdropFilter: 'blur(14px)',
+          }}
+        >
+          {PRESETS.map((p) => {
+            const active = p.id === frameState.presetId;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setFrameState((prev) => ({ ...prev, presetId: p.id }))}
+                style={{
+                  backgroundColor: active ? '#FFFFFF' : 'transparent',
+                  color: active ? '#09090B' : '#A1A1AA',
+                  border: 'none',
+                  borderRadius: 999,
+                  padding: '6px 13px',
+                  fontSize: 13,
+                  fontWeight: active ? 700 : 500,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  transition: 'background-color 160ms ease, color 160ms ease',
+                }}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+
+          <div
+            style={{
+              width: 1,
+              height: 18,
+              backgroundColor: 'rgba(255, 255, 255, 0.14)',
+              margin: '0 4px',
+            }}
+          />
+
+          <button
+            type="button"
+            onClick={() =>
+              setFrameState((prev) => ({ ...prev, landscape: !prev.landscape }))
+            }
+            title={
+              frameState.landscape ? 'Switch to portrait' : 'Switch to landscape'
+            }
+            style={{
+              backgroundColor: 'rgba(255, 255, 255, 0.08)',
+              color: '#F4F4F5',
+              border: 'none',
+              borderRadius: 999,
+              padding: '6px 12px',
+              fontSize: 13,
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {frameState.landscape ? 'Portrait ↻' : 'Landscape ↻'}
+          </button>
+
+          <span
+            style={{
+              color: '#8E8E9A',
+              fontSize: 12,
+              fontVariantNumeric: 'tabular-nums',
+              padding: '0 10px 0 4px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {frameW} × {frameH}
+            {Math.abs(scale - 1) > 0.01 ? ` · ${Math.round(scale * 100)}%` : ''}
+          </span>
         </div>
       </div>
     </div>
