@@ -138,18 +138,19 @@ export function WebDeviceFrame({
           data-feedback-ignore="true"
           style={{
             position: 'fixed',
-            bottom: 14,
-            left: 14,
+            bottom: 24,
+            left: '50%',
+            transform: 'translateX(-50%)',
             zIndex: 99990,
             display: 'flex',
             alignItems: 'center',
             gap: 4,
-            padding: '4px 6px',
+            padding: '6px 8px',
             borderRadius: 999,
-            backgroundColor: 'rgba(12, 12, 15, 0.82)',
-            border: '1px solid rgba(255, 255, 255, 0.14)',
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
-            backdropFilter: 'blur(12px)',
+            backgroundColor: 'rgba(14, 14, 18, 0.92)',
+            border: '1px solid rgba(255, 255, 255, 0.18)',
+            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.52)',
+            backdropFilter: 'blur(14px)',
             fontFamily: 'system-ui, -apple-system, sans-serif',
           }}
         >
@@ -165,10 +166,11 @@ export function WebDeviceFrame({
                   color: active ? '#FFFFFF' : '#A1A1AA',
                   border: 'none',
                   borderRadius: 999,
-                  padding: '4px 9px',
-                  fontSize: 11,
+                  padding: '6px 13px',
+                  fontSize: 13,
                   fontWeight: active ? 700 : 500,
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 {p.label}

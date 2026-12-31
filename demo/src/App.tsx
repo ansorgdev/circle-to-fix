@@ -22,7 +22,7 @@ export function App() {
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedInstall, setCopiedInstall] = useState(false);
 
-  const handleCapture = useCallback((payload: FeedbackCapturePayload) => {
+  const handleCapture = useCallback(async (payload: FeedbackCapturePayload) => {
     setCaptures((prev) => {
       const id = String(prev.length + 1).padStart(3, '0');
       const item: DemoCaptureItem = {
@@ -34,6 +34,20 @@ export function App() {
       setActiveTab('preview');
       return [item, ...prev];
     });
+
+    // When running locally in dev mode, also forward captures to the local
+    // .feedback/ receiver so we can dogfood Circle to Fix on its own demo site!
+    if (import.meta.env.DEV) {
+      try {
+        await fetch('http://127.0.0.1:4546/feedback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // Local feedback server not running — ignore in demo inspector
+      }
+    }
   }, []);
 
   const activeCapture = useMemo(
@@ -130,7 +144,7 @@ export function App() {
                   <h2 className="panel-title">Sample App · Try Circling a Bug</h2>
                 </div>
                 <span style={{ fontSize: 11, color: '#71717a' }}>
-                  Device frame switcher ↙
+                  Device frame switcher ↓
                 </span>
               </div>
 

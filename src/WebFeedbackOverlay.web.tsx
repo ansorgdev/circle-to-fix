@@ -497,23 +497,38 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            top: 14,
+            top: 22,
             left: '50%',
             transform: 'translateX(-50%)',
-            backgroundColor: 'rgba(9, 9, 11, 0.86)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            backgroundColor: 'rgba(12, 12, 16, 0.94)',
             color: '#FFFFFF',
-            border: '1px solid rgba(255, 45, 85, 0.65)',
+            border: '1px solid rgba(255, 45, 85, 0.75)',
             borderRadius: 999,
-            padding: '6px 14px',
-            fontSize: 12,
+            padding: '10px 20px',
+            fontSize: 14,
             fontWeight: 600,
+            letterSpacing: '-0.01em',
             fontFamily: 'system-ui, -apple-system, sans-serif',
-            boxShadow: '0 6px 24px rgba(0, 0, 0, 0.35)',
-            backdropFilter: 'blur(10px)',
+            boxShadow:
+              '0 12px 36px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 45, 85, 0.25)',
+            backdropFilter: 'blur(14px)',
             pointerEvents: 'none',
             whiteSpace: 'nowrap',
           }}
         >
+          <span
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: 999,
+              backgroundColor: '#FF2D55',
+              boxShadow: '0 0 10px rgba(255, 45, 85, 0.9)',
+              flexShrink: 0,
+            }}
+          />
           {shortcutKey} held — drag to circle what needs changing
         </div>
       )}
@@ -523,23 +538,24 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            bottom: 16,
+            bottom: 28,
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
             flexWrap: 'wrap',
             alignItems: 'center',
             justifyContent: 'flex-end',
-            gap: 6,
-            backgroundColor: 'rgba(12, 12, 15, 0.92)',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
-            borderRadius: 14,
-            padding: '8px 10px',
-            boxShadow: '0 12px 36px rgba(0, 0, 0, 0.48)',
-            backdropFilter: 'blur(14px)',
+            gap: 8,
+            backgroundColor: 'rgba(14, 14, 18, 0.96)',
+            border: '1px solid rgba(255, 255, 255, 0.2)',
+            borderRadius: 16,
+            padding: '12px 14px',
+            boxShadow:
+              '0 20px 56px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 45, 85, 0.22)',
+            backdropFilter: 'blur(18px)',
             pointerEvents: 'auto',
             fontFamily: 'system-ui, -apple-system, sans-serif',
-            width: 'min(520px, calc(100vw - 20px))',
+            width: 'min(640px, calc(100vw - 24px))',
             boxSizing: 'border-box',
           }}
         >
@@ -560,14 +576,14 @@ export function WebFeedbackOverlay({
             placeholder="What should change? (Enter to save, Esc to cancel)"
             disabled={saving}
             style={{
-              flex: '1 1 200px',
+              flex: '1 1 260px',
               minWidth: 0,
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
+              backgroundColor: 'rgba(255, 255, 255, 0.09)',
               color: '#FFFFFF',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              borderRadius: 9,
-              padding: '7px 11px',
-              fontSize: 13,
+              border: '1px solid rgba(255, 255, 255, 0.18)',
+              borderRadius: 10,
+              padding: '10px 14px',
+              fontSize: 14.5,
               outline: 'none',
             }}
           />
@@ -576,14 +592,15 @@ export function WebFeedbackOverlay({
             onClick={() => setStrokes((prev) => prev.slice(0, -1))}
             disabled={saving}
             style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.09)',
-              color: '#E4E4E7',
+              backgroundColor: 'rgba(255, 255, 255, 0.1)',
+              color: '#F4F4F5',
               border: 'none',
-              borderRadius: 8,
-              padding: '7px 10px',
-              fontSize: 12,
+              borderRadius: 10,
+              padding: '10px 14px',
+              fontSize: 13.5,
               fontWeight: 600,
               cursor: 'pointer',
+              whiteSpace: 'nowrap',
             }}
           >
             Undo
@@ -593,14 +610,15 @@ export function WebFeedbackOverlay({
             onClick={clearAll}
             disabled={saving}
             style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.09)',
-              color: '#E4E4E7',
+              backgroundColor: 'rgba(255, 255, 255, 0.1)',
+              color: '#F4F4F5',
               border: 'none',
-              borderRadius: 8,
-              padding: '7px 10px',
-              fontSize: 12,
+              borderRadius: 10,
+              padding: '10px 14px',
+              fontSize: 13.5,
               fontWeight: 600,
               cursor: 'pointer',
+              whiteSpace: 'nowrap',
             }}
           >
             Cancel
@@ -613,12 +631,13 @@ export function WebFeedbackOverlay({
               backgroundColor: '#FF2D55',
               color: '#FFFFFF',
               border: 'none',
-              borderRadius: 8,
-              padding: '7px 14px',
-              fontSize: 12,
+              borderRadius: 10,
+              padding: '10px 18px',
+              fontSize: 13.5,
               fontWeight: 700,
               cursor: saving ? 'wait' : 'pointer',
               opacity: saving ? 0.7 : 1,
+              whiteSpace: 'nowrap',
             }}
           >
             {saving ? 'Saving…' : 'Save'}
@@ -631,20 +650,20 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            bottom: hasStrokes ? 76 : 20,
+            bottom: hasStrokes ? 98 : 28,
             left: '50%',
             transform: 'translateX(-50%)',
             backgroundColor:
               toast.kind === 'ok'
-                ? 'rgba(16, 185, 129, 0.94)'
-                : 'rgba(220, 38, 38, 0.94)',
+                ? 'rgba(16, 185, 129, 0.95)'
+                : 'rgba(220, 38, 38, 0.95)',
             color: '#FFFFFF',
             borderRadius: 999,
-            padding: '7px 16px',
-            fontSize: 12,
+            padding: '9px 18px',
+            fontSize: 13.5,
             fontWeight: 600,
             fontFamily: 'system-ui, -apple-system, sans-serif',
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+            boxShadow: '0 10px 30px rgba(0, 0, 0, 0.45)',
             pointerEvents: 'none',
             whiteSpace: 'nowrap',
           }}
