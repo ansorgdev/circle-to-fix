@@ -86,6 +86,7 @@ To batch multiple fixes, circle several issues in a row and tell your agent to p
 | `endpoint` | `string` | `'http://127.0.0.1:4545/feedback'` | Local HTTP receiver URL. |
 | `shortcutKey` | `'Shift' \| 'Alt'` | `'Shift'` | Modifier key held while drawing circles. |
 | `getAppState` | `() => Record<string, unknown>` | `undefined` | Optional callback returning custom app state to store in `appState`. |
+| `onCapture` | `(payload: FeedbackCapturePayload) => void \| Promise<void>` | `undefined` | Optional custom handler called instead of POSTing to `endpoint`. |
 | `enabled` | `boolean` | Dev mode only (`__DEV__` / `NODE_ENV !== 'production'`) | Override whether the overlay is active. |
 
 ### `WebDeviceFrame`

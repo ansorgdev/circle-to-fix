@@ -3,6 +3,7 @@ import { domToPng } from 'modern-screenshot';
 import {
   DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE,
   FeedbackBounds,
+  FeedbackCapturePayload,
   FeedbackElementSummary,
   WebFeedbackOverlayProps,
   isDevEnvironment,
@@ -196,6 +197,7 @@ export function WebFeedbackOverlay({
   endpoint = DEFAULT_FEEDBACK_ENDPOINT,
   shortcutKey = 'Shift',
   getAppState,
+  onCapture,
   enabled = isDevEnvironment(),
 }: WebFeedbackOverlayProps = {}) {
   const [shortcutHeld, setShortcutHeld] = useState(false);
@@ -361,7 +363,7 @@ export function WebFeedbackOverlay({
         }
       }
 
-      const payload = {
+      const payload: FeedbackCapturePayload = {
         imageDataUrl,
         captureError,
         note: note.trim(),
@@ -376,6 +378,18 @@ export function WebFeedbackOverlay({
         url: window.location.href,
         appState,
       };
+
+      if (onCapture) {
+        await onCapture(payload);
+        clearAll();
+        showToast(
+          'ok',
+          captureError
+            ? 'Captured (metadata only — screenshot failed)'
+            : 'Captured feedback!'
+        );
+        return;
+      }
 
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -413,7 +427,7 @@ export function WebFeedbackOverlay({
     } finally {
       setSaving(false);
     }
-  }, [clearAll, endpoint, getAppState, note, saving, showToast, strokes]);
+  }, [clearAll, endpoint, getAppState, note, onCapture, saving, showToast, strokes]);
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),

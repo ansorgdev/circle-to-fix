@@ -37,6 +37,18 @@ export interface FeedbackRecord {
   captureError?: string | null;
 }
 
+export interface FeedbackCapturePayload {
+  imageDataUrl: string | null;
+  captureError: string | null;
+  note: string;
+  bounds: FeedbackBounds | null;
+  strokeCount: number;
+  elementsUnderCircle: FeedbackElementSummary[];
+  viewport: FeedbackViewport;
+  url: string;
+  appState: Record<string, unknown> | null;
+}
+
 export interface WebFeedbackOverlayProps {
   /** Local feedback receiver endpoint. Defaults to `http://127.0.0.1:4545/feedback`. */
   endpoint?: string;
@@ -44,6 +56,11 @@ export interface WebFeedbackOverlayProps {
   shortcutKey?: FeedbackShortcutKey;
   /** Optional callback returning app-specific state to attach to each feedback JSON record. */
   getAppState?: () => Record<string, unknown>;
+  /**
+   * Optional custom capture handler. When provided, called instead of POSTing to `endpoint`.
+   * Useful for serverless demos or forwarding captures to custom tools (Slack, Linear, etc.).
+   */
+  onCapture?: (payload: FeedbackCapturePayload) => void | Promise<void>;
   /** Override whether the overlay is active. Defaults to development mode only. */
   enabled?: boolean;
 }
