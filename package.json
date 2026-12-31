@@ -30,8 +30,8 @@
     }
   },
   "bin": {
-    "circle-to-fix": "./scripts/feedback-server.mjs",
-    "circle-to-fix-dev": "./scripts/dev-web-feedback.mjs"
+    "circle-to-fix": "scripts/feedback-server.mjs",
+    "circle-to-fix-dev": "scripts/dev-web-feedback.mjs"
   },
   "files": [
     "dist",
@@ -59,5 +59,13 @@
     "react": "^19.0.0",
     "tsup": "^8.4.0",
     "typescript": "^5.8.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ansorgdev/circle-to-fix.git"
+  },
+  "homepage": "https://github.com/ansorgdev/circle-to-fix#readme",
+  "bugs": {
+    "url": "https://github.com/ansorgdev/circle-to-fix/issues"
   }
 }
