@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type PointerEvent } from 'react';
 import {
   WebDeviceFrame,
   WebFeedbackOverlay,
@@ -21,6 +21,12 @@ export function App() {
   const [activeTab, setActiveTab] = useState<InspectorTab>('preview');
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedInstall, setCopiedInstall] = useState(false);
+
+  const handleSpotlightMove = useCallback((e: PointerEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+  }, []);
 
   const handleCapture = useCallback(async (payload: FeedbackCapturePayload) => {
     setCaptures((prev) => {
@@ -141,7 +147,7 @@ export function App() {
 
           <main className="playground-grid">
             {/* Left: Sample app with intentional UI flaws */}
-            <section className="panel">
+            <section className="panel" onPointerMove={handleSpotlightMove}>
               <div className="panel-head">
                 <div className="panel-title-wrap">
                   <div className="window-dots" aria-hidden="true">
@@ -248,7 +254,7 @@ export function App() {
             </section>
 
             {/* Right: Live AI agent inspector */}
-            <section className="panel">
+            <section className="panel" onPointerMove={handleSpotlightMove}>
               <div className="panel-head">
                 <h2 className="panel-title">What Your AI Agent Sees</h2>
                 {activeCapture ? (
@@ -398,7 +404,7 @@ export function App() {
           </main>
 
           <section className="steps-section" aria-label="How it works">
-            <div className="step-card">
+            <div className="step-card" onPointerMove={handleSpotlightMove}>
               <div className="step-card-num">Step 01</div>
               <h3>Install the dev dependency</h3>
               <p>
@@ -407,7 +413,7 @@ export function App() {
               </p>
               <pre className="step-code">npm install -D circle-to-fix</pre>
             </div>
-            <div className="step-card">
+            <div className="step-card" onPointerMove={handleSpotlightMove}>
               <div className="step-card-num">Step 02</div>
               <h3>Drop into your app root</h3>
               <p>
@@ -416,7 +422,7 @@ export function App() {
               </p>
               <pre className="step-code">{`<WebFeedbackOverlay />`}</pre>
             </div>
-            <div className="step-card">
+            <div className="step-card" onPointerMove={handleSpotlightMove}>
               <div className="step-card-num">Step 03</div>
               <h3>Run the local receiver</h3>
               <p>
