@@ -1,0 +1,30 @@
+{
+  "name": "circle-to-fix",
+  "version": "0.1.0",
+  "description": "Hold Shift, circle any UI element, type a note, and hand your AI coding agent an annotated PNG + DOM metadata.",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "files": [
+    "src",
+    "scripts",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "feedback": "node scripts/feedback-server.mjs",
+    "dev:feedback": "node scripts/dev-web-feedback.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "modern-screenshot": ">=4.0.0",
+    "react": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "modern-screenshot": "^4.6.0",
+    "react": "^19.0.0",
+    "typescript": "^5.8.0"
+  }
+}
