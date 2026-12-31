@@ -94,6 +94,14 @@ export function App() {
             </div>
             <div className="nav-links">
               <a
+                className="nav-link-ghost"
+                href="https://ansorg.dev"
+                target="_blank"
+                rel="noreferrer"
+              >
+                ansorg.dev
+              </a>
+              <a
                 className="nav-link"
                 href="https://github.com/ansorgdev/circle-to-fix"
                 target="_blank"
@@ -418,6 +426,34 @@ export function App() {
               <pre className="step-code">npx circle-to-fix</pre>
             </div>
           </section>
+
+          <footer className="footer">
+            <span>
+              Part of{' '}
+              <a href="https://ansorg.dev" target="_blank" rel="noreferrer">
+                ansorg.dev
+              </a>{' '}
+              · MIT License
+            </span>
+            <div className="footer-links">
+              <a href="https://ansorg.dev" target="_blank" rel="noreferrer">
+                Hub
+              </a>
+              <a href="https://ansorg.dev/speedometer" target="_blank" rel="noreferrer">
+                Speedometer
+              </a>
+              <a
+                href="https://github.com/ansorgdev/circle-to-fix"
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub
+              </a>
+              <a href="https://x.com/ansorgdev" target="_blank" rel="noreferrer">
+                @ansorgdev
+              </a>
+            </div>
+          </footer>
         </div>
       </div>
 
