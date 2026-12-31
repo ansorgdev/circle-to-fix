@@ -445,7 +445,7 @@ export function App() {
               <a href="https://ansorg.dev" target="_blank" rel="noreferrer">
                 Hub
               </a>
-              <a href="https://ansorg.dev/speedometer" target="_blank" rel="noreferrer">
+              <a href="https://speedometer.ansorg.dev" target="_blank" rel="noreferrer">
                 Speedometer
               </a>
               <a
