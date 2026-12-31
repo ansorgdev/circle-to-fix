@@ -11,12 +11,16 @@ interface DemoCaptureItem {
   payload: FeedbackCapturePayload;
 }
 
+type InspectorTab = 'preview' | 'json' | 'prompt';
+
 export function App() {
   const [billing, setBilling] = useState<'monthly' | 'yearly'>('yearly');
   const [theme, setTheme] = useState<'dark' | 'slate'>('dark');
   const [captures, setCaptures] = useState<DemoCaptureItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('preview');
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [copiedInstall, setCopiedInstall] = useState(false);
 
   const handleCapture = useCallback((payload: FeedbackCapturePayload) => {
     setCaptures((prev) => {
@@ -27,6 +31,7 @@ export function App() {
         payload,
       };
       setSelectedId(id);
+      setActiveTab('preview');
       return [item, ...prev];
     });
   }, []);
@@ -53,12 +58,11 @@ export function App() {
     );
   }, [activeCapture]);
 
-  const copyJson = async () => {
-    if (!formattedJson) return;
+  const copyText = async (text: string, onDone: (v: boolean) => void) => {
     try {
-      await navigator.clipboard.writeText(formattedJson);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      await navigator.clipboard.writeText(text);
+      onDone(true);
+      setTimeout(() => onDone(false), 1800);
     } catch {
       // clipboard unavailable
     }
@@ -66,182 +70,341 @@ export function App() {
 
   return (
     <WebDeviceFrame enabled>
-      <div className="page">
-        <header className="header">
-          <div>
+      <div className="shell">
+        <div className="page">
+          <nav className="nav">
             <div className="brand">
               <span className="brand-dot" />
-              <h1>Circle to Fix</h1>
+              <span>Circle to Fix</span>
+              <span className="nav-badge">MIT · React &amp; Expo Web</span>
             </div>
-            <p className="brand-sub">
-              Hold Shift, circle any UI bug, type a note, and hand your AI coding agent an
-              annotated PNG + DOM metadata.
+            <div className="nav-links">
+              <a
+                className="nav-link"
+                href="https://github.com/ansorgdev/circle-to-fix"
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub ↗
+              </a>
+            </div>
+          </nav>
+
+          <header className="hero">
+            <div className="hero-eyebrow">
+              Visual feedback for T3 Code, Claude Code &amp; Cursor
+            </div>
+            <h1>Circle any UI bug. Let your AI agent fix it.</h1>
+            <p>
+              Hold Shift, draw a circle around what looks off, type a one-line note, and
+              save an annotated PNG + DOM metadata straight to <code>.feedback/</code>.
             </p>
-          </div>
-          <div className="hint-banner">
-            <span>
-              Hold <kbd>Shift</kbd> + drag to circle something → type a note → press{' '}
-              <kbd>Enter</kbd>
-            </span>
-          </div>
-        </header>
-
-        <main className="grid">
-          {/* Left: Sample app with intentional UI flaws to circle */}
-          <section className="panel">
-            <div className="panel-head">
-              <h2 className="panel-title">Sample App (Try Circling a Bug)</h2>
-              <span style={{ fontSize: 11, color: '#a1a1aa' }}>
-                Bottom-left pill switches device frames
-              </span>
-            </div>
-
-            <div className="panel-body">
-              <div className="controls">
-                <button
-                  type="button"
-                  className={`chip ${billing === 'monthly' ? 'active' : ''}`}
-                  onClick={() => setBilling('monthly')}
-                >
-                  Monthly
-                </button>
-                <button
-                  type="button"
-                  className={`chip ${billing === 'yearly' ? 'active' : ''}`}
-                  onClick={() => setBilling('yearly')}
-                >
-                  Yearly
-                </button>
-                <button
-                  type="button"
-                  className={`chip ${theme === 'dark' ? 'active' : ''}`}
-                  onClick={() => setTheme('dark')}
-                >
-                  Theme: Dark
-                </button>
-                <button
-                  type="button"
-                  className={`chip ${theme === 'slate' ? 'active' : ''}`}
-                  onClick={() => setTheme('slate')}
-                >
-                  Theme: Slate
-                </button>
+            <div className="hero-actions">
+              <button
+                type="button"
+                className="install-pill"
+                onClick={() =>
+                  void copyText('npm install -D circle-to-fix', setCopiedInstall)
+                }
+              >
+                <span className="prefix">$</span>
+                <span>npm install -D circle-to-fix</span>
+                <span className="copy-tag">{copiedInstall ? 'Copied!' : 'Copy'}</span>
+              </button>
+              <div className="try-pill">
+                Hold <kbd>Shift</kbd> + drag anywhere below to try it live
               </div>
+            </div>
+          </header>
 
-              <div className={`mock-app ${theme}`}>
-                <div className="mock-topbar">
-                  <span className="mock-brand">Acme Cloud</span>
-                  <span
-                    className="sync-pill"
-                    data-testid="sync-status"
-                    aria-label="Sync status indicator"
-                  >
-                    Syncing workspace settings...
-                  </span>
-                </div>
-
-                <div className="pricing-card" data-testid="pricing-card">
-                  <span
-                    className="promo-badge"
-                    data-testid="promo-badge"
-                    aria-label="Save 40 percent badge"
-                  >
-                    SAVE 40%
-                  </span>
-                  <h3 className="plan-name">Pro Plan</h3>
-                  <div className="plan-price" data-testid="plan-price">
-                    {billing === 'yearly' ? '$19' : '$32'}{' '}
-                    <span>/ month{billing === 'yearly' ? ' (billed yearly)' : ''}</span>
+          <main className="playground-grid">
+            {/* Left: Sample app with intentional UI flaws */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title-wrap">
+                  <div className="window-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
                   </div>
-                  <ul className="feature-list">
-                    <li>Unlimited team workspaces</li>
-                    <li>Priority CI runners &amp; preview links</li>
-                    <li>90-day audit history</li>
-                  </ul>
-                  <button
-                    type="button"
-                    className="upgrade-cta"
-                    data-testid="upgrade-cta"
-                    aria-label="Upgrade to Pro plan"
-                  >
-                    Upgrade to Pro
-                  </button>
+                  <h2 className="panel-title">Sample App · Try Circling a Bug</h2>
                 </div>
+                <span style={{ fontSize: 11, color: '#71717a' }}>
+                  Device frame switcher ↙
+                </span>
               </div>
 
-              <div className="bug-ideas">
-                <strong>3 intentional bugs to try circling:</strong>
-                <div>1. The yellow “SAVE 40%” badge overlaps the “Pro Plan” heading.</div>
-                <div>2. The “Upgrade to Pro” button has low contrast and odd left margin.</div>
-                <div>3. The green “Syncing workspace…” pill truncates too early.</div>
-              </div>
-            </div>
-          </section>
-
-          {/* Right: Live AI agent payload preview */}
-          <section className="panel">
-            <div className="panel-head">
-              <h2 className="panel-title">What Your AI Agent Sees (.feedback/latest.json)</h2>
-              {activeCapture && (
-                <div className="action-row">
-                  {activeCapture.payload.imageDataUrl && (
-                    <a
-                      className="btn-small"
-                      href={activeCapture.payload.imageDataUrl}
-                      download={`circle-to-fix-${activeCapture.id}.png`}
+              <div className="panel-body">
+                <div className="controls">
+                  <div className="chip-group">
+                    <button
+                      type="button"
+                      className={`chip ${billing === 'monthly' ? 'active' : ''}`}
+                      onClick={() => setBilling('monthly')}
                     >
-                      Download PNG
-                    </a>
-                  )}
-                  <button type="button" className="btn-small" onClick={() => void copyJson()}>
-                    {copied ? 'Copied!' : 'Copy JSON'}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="panel-body">
-              {!activeCapture ? (
-                <div className="empty-state">
-                  <div className="empty-circle">◎</div>
-                  <div>
-                    No captures yet. Hold <kbd>Shift</kbd> and draw a red circle around one of
-                    the bugs on the left, type a short note, and hit <kbd>Enter</kbd>.
+                      Monthly
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${billing === 'yearly' ? 'active' : ''}`}
+                      onClick={() => setBilling('yearly')}
+                    >
+                      Yearly
+                    </button>
+                  </div>
+                  <div className="chip-group">
+                    <button
+                      type="button"
+                      className={`chip ${theme === 'dark' ? 'active' : ''}`}
+                      onClick={() => setTheme('dark')}
+                    >
+                      Dark
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${theme === 'slate' ? 'active' : ''}`}
+                      onClick={() => setTheme('slate')}
+                    >
+                      Slate
+                    </button>
                   </div>
                 </div>
-              ) : (
-                <>
-                  {captures.length > 1 && (
-                    <div className="history-row">
-                      {captures.map((item) => (
+
+                <div className={`mock-app ${theme}`}>
+                  <div className="mock-topbar">
+                    <span className="mock-brand">
+                      <span className="mock-logo" />
+                      Acme Cloud
+                    </span>
+                    <span
+                      className="sync-pill"
+                      data-testid="sync-status"
+                      aria-label="Sync status indicator"
+                    >
+                      Syncing workspace settings...
+                    </span>
+                  </div>
+
+                  <div className="pricing-card" data-testid="pricing-card">
+                    <span
+                      className="promo-badge"
+                      data-testid="promo-badge"
+                      aria-label="Save 40 percent badge"
+                    >
+                      SAVE 40%
+                    </span>
+                    <h3 className="plan-name">Pro Plan</h3>
+                    <div className="plan-price" data-testid="plan-price">
+                      {billing === 'yearly' ? '$19' : '$32'}{' '}
+                      <span>/ month{billing === 'yearly' ? ' (billed yearly)' : ''}</span>
+                    </div>
+                    <ul className="feature-list">
+                      <li>Unlimited team workspaces</li>
+                      <li>Priority CI runners &amp; preview links</li>
+                      <li>90-day audit history</li>
+                    </ul>
+                    <button
+                      type="button"
+                      className="upgrade-cta"
+                      data-testid="upgrade-cta"
+                      aria-label="Upgrade to Pro plan"
+                    >
+                      Upgrade to Pro
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bug-ideas">
+                  <div className="bug-ideas-box">
+                    <strong>3 intentional bugs to try circling:</strong>
+                    <div>1. Yellow “SAVE 40%” badge overlaps the “Pro Plan” title.</div>
+                    <div>2. “Upgrade to Pro” button has low contrast and odd margin.</div>
+                    <div>3. Green “Syncing workspace…” pill truncates too early.</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Right: Live AI agent inspector */}
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">What Your AI Agent Sees</h2>
+                {activeCapture ? (
+                  <div className="inspector-tabs">
+                    <button
+                      type="button"
+                      className={`tab-btn ${activeTab === 'preview' ? 'active' : ''}`}
+                      onClick={() => setActiveTab('preview')}
+                    >
+                      PNG + JSON
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${activeTab === 'json' ? 'active' : ''}`}
+                      onClick={() => setActiveTab('json')}
+                    >
+                      latest.json
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${activeTab === 'prompt' ? 'active' : ''}`}
+                      onClick={() => setActiveTab('prompt')}
+                    >
+                      Agent Prompt
+                    </button>
+                  </div>
+                ) : (
+                  <span style={{ fontSize: 11, color: '#71717a' }}>
+                    .feedback/latest.json
+                  </span>
+                )}
+              </div>
+
+              <div className="panel-body">
+                {!activeCapture ? (
+                  <div className="empty-state">
+                    <div className="empty-circle">◎</div>
+                    <div>
+                      Circle any element on the left to inspect the exact annotated PNG
+                      and DOM metadata your coding agent receives.
+                    </div>
+                    <div className="empty-steps">
+                      <div className="empty-step">
+                        <span className="step-num">1</span>
+                        <span>
+                          Hold <kbd>Shift</kbd> and drag to circle a UI bug
+                        </span>
+                      </div>
+                      <div className="empty-step">
+                        <span className="step-num">2</span>
+                        <span>
+                          Type what should change and press <kbd>Enter</kbd>
+                        </span>
+                      </div>
+                      <div className="empty-step">
+                        <span className="step-num">3</span>
+                        <span>See the annotated screenshot + DOM selectors here</span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="controls" style={{ marginBottom: 12 }}>
+                      <div className="chip-group">
+                        {captures.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`chip ${item.id === activeCapture.id ? 'active' : ''}`}
+                            onClick={() => setSelectedId(item.id)}
+                          >
+                            #{item.id}
+                            {item.payload.note
+                              ? ` · ${item.payload.note.slice(0, 16)}`
+                              : ''}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="action-row">
+                        {activeCapture.payload.imageDataUrl && (
+                          <a
+                            className="btn-small"
+                            href={activeCapture.payload.imageDataUrl}
+                            download={`circle-to-fix-${activeCapture.id}.png`}
+                          >
+                            Download PNG
+                          </a>
+                        )}
                         <button
-                          key={item.id}
                           type="button"
-                          className={`chip ${item.id === activeCapture.id ? 'active' : ''}`}
-                          onClick={() => setSelectedId(item.id)}
+                          className="btn-small"
+                          onClick={() => void copyText(formattedJson, setCopiedJson)}
                         >
-                          #{item.id}
-                          {item.payload.note ? ` · ${item.payload.note.slice(0, 18)}` : ''}
+                          {copiedJson ? 'Copied!' : 'Copy JSON'}
                         </button>
-                      ))}
+                      </div>
                     </div>
-                  )}
 
-                  {activeCapture.payload.imageDataUrl && (
-                    <div className="preview-img-wrap">
-                      <img
-                        src={activeCapture.payload.imageDataUrl}
-                        alt={`Annotated capture #${activeCapture.id}`}
-                      />
-                    </div>
-                  )}
+                    {activeTab === 'preview' && (
+                      <>
+                        {activeCapture.payload.imageDataUrl && (
+                          <div className="preview-img-wrap">
+                            <img
+                              src={activeCapture.payload.imageDataUrl}
+                              alt={`Annotated capture #${activeCapture.id}`}
+                            />
+                          </div>
+                        )}
+                        <pre className="json-box" style={{ maxHeight: 200 }}>
+                          {formattedJson}
+                        </pre>
+                      </>
+                    )}
 
-                  <pre className="json-box">{formattedJson}</pre>
-                </>
-              )}
+                    {activeTab === 'json' && (
+                      <pre className="json-box" style={{ maxHeight: 420 }}>
+                        {formattedJson}
+                      </pre>
+                    )}
+
+                    {activeTab === 'prompt' && (
+                      <div className="prompt-box">
+                        <p style={{ marginTop: 0 }}>
+                          Paste this into <strong>T3 Code</strong>,{' '}
+                          <strong>Claude Code</strong>, or <strong>Cursor</strong>:
+                        </p>
+                        <pre className="step-code" style={{ whiteSpace: 'pre-wrap' }}>
+                          {`Read .feedback/latest.json and inspect its annotated PNG screenshot, then fix the circled issue${
+                            activeCapture.payload.note
+                              ? `: "${activeCapture.payload.note}"`
+                              : '.'
+                          }`}
+                        </pre>
+                        <p style={{ marginBottom: 0, marginTop: 14, color: '#8e8e9a' }}>
+                          Detected{' '}
+                          <code>{activeCapture.payload.elementsUnderCircle.length}</code>{' '}
+                          DOM element(s) under your circle with{' '}
+                          <code>data-testid</code>, <code>aria-label</code>, and exact
+                          bounding boxes.
+                        </p>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </section>
+          </main>
+
+          <section className="steps-section" aria-label="How it works">
+            <div className="step-card">
+              <div className="step-card-num">Step 01</div>
+              <h3>Install the dev dependency</h3>
+              <p>
+                Zero-overhead no-op stubs on React Native iOS/Android via conditional
+                package exports.
+              </p>
+              <pre className="step-code">npm install -D circle-to-fix</pre>
+            </div>
+            <div className="step-card">
+              <div className="step-card-num">Step 02</div>
+              <h3>Drop into your app root</h3>
+              <p>
+                Dev-only by default. Pass <code>getAppState</code> to attach route, theme,
+                or feature flags.
+              </p>
+              <pre className="step-code">{`<WebFeedbackOverlay />`}</pre>
+            </div>
+            <div className="step-card">
+              <div className="step-card-num">Step 03</div>
+              <h3>Run the local receiver</h3>
+              <p>
+                Saves numbered PNG + JSON pairs into <code>.feedback/</code> for any AI
+                coding agent to read.
+              </p>
+              <pre className="step-code">npx circle-to-fix</pre>
             </div>
           </section>
-        </main>
+        </div>
       </div>
 
       <WebFeedbackOverlay
