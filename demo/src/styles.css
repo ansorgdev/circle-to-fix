@@ -439,6 +439,7 @@ kbd {
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .bug-ideas {
@@ -673,4 +674,42 @@ kbd {
   font-size: 11.5px;
   color: #e4e4e7;
   overflow-x: auto;
+}
+
+@media (max-width: 520px) {
+  .page {
+    padding: 14px 14px 84px;
+  }
+
+  .nav {
+    padding: 8px 0 22px;
+  }
+
+  .nav-badge {
+    display: none;
+  }
+
+  .install-pill {
+    font-size: 11.5px;
+    padding: 8px 11px;
+    gap: 7px;
+  }
+
+  .try-pill {
+    font-size: 12px;
+    padding: 8px 12px;
+    text-align: center;
+  }
+
+  .panel-body {
+    padding: 14px;
+  }
+
+  .mock-app {
+    padding: 14px;
+  }
+
+  .pricing-card {
+    padding: 16px;
+  }
 }

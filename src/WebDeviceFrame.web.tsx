@@ -265,7 +265,9 @@ export function WebDeviceFrame({
           onClick={() =>
             setFrameState((prev) => ({ ...prev, landscape: !prev.landscape }))
           }
-          title="Rotate portrait / landscape"
+          title={
+            frameState.landscape ? 'Switch to portrait' : 'Switch to landscape'
+          }
           style={{
             backgroundColor: 'rgba(255, 255, 255, 0.08)',
             color: '#F4F4F5',
@@ -275,9 +277,10 @@ export function WebDeviceFrame({
             fontSize: 12,
             fontWeight: 600,
             cursor: 'pointer',
+            whiteSpace: 'nowrap',
           }}
         >
-          {frameState.landscape ? 'Landscape ↻' : 'Portrait ↻'}
+          {frameState.landscape ? 'Portrait ↻' : 'Landscape ↻'}
         </button>
 
         <span

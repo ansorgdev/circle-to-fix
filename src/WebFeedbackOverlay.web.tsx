@@ -516,7 +516,8 @@ export function WebFeedbackOverlay({
               '0 12px 36px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 45, 85, 0.25)',
             backdropFilter: 'blur(14px)',
             pointerEvents: 'none',
-            whiteSpace: 'nowrap',
+            maxWidth: 'calc(100vw - 24px)',
+            textAlign: 'center',
           }}
         >
           <span
