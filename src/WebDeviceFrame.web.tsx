@@ -72,7 +72,21 @@ export function WebDeviceFrame({
       ? { w: 1280, h: 800 }
       : { w: window.innerWidth, h: window.innerHeight }
   );
+  const [iframeLoaded, setIframeLoaded] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    if (frameState.presetId === 'full') {
+      setIframeLoaded(false);
+    }
+  }, [frameState.presetId]);
+
+  const iframeUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    const u = new URL(window.location.href);
+    u.searchParams.set('__deviceFrame', '1');
+    return u.toString();
+  }, []);
 
   useEffect(() => {
     if (!enabled || insideIframe || typeof window === 'undefined') return;
@@ -185,16 +199,16 @@ export function WebDeviceFrame({
   const frameW = frameState.landscape ? preset.height : preset.width;
   const frameH = frameState.landscape ? preset.width : preset.height;
   const bezelPad = 12;
-  const toolbarH = 56;
+  const toolbarH = 62;
   const availW = Math.max(240, winSize.w - 48);
-  const availH = Math.max(240, winSize.h - toolbarH - 36);
-  const scale = Math.min(1, availW / (frameW + bezelPad * 2), availH / (frameH + bezelPad * 2));
-
-  const iframeUrl = (() => {
-    const u = new URL(window.location.href);
-    u.searchParams.set('__deviceFrame', '1');
-    return u.toString();
-  })();
+  const availH = Math.max(240, winSize.h - toolbarH - 32);
+  // Allow modest scale-up (up to 1.25x) on large monitors so phones stay legible
+  const scale = Math.min(
+    1.25,
+    availW / (frameW + bezelPad * 2),
+    availH / (frameH + bezelPad * 2)
+  );
+  const smooth = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
   return (
     <div
@@ -248,10 +262,11 @@ export function WebDeviceFrame({
                   color: active ? '#09090B' : '#A1A1AA',
                   border: 'none',
                   borderRadius: 999,
-                  padding: '5px 11px',
-                  fontSize: 12,
+                  padding: '6px 13px',
+                  fontSize: 13,
                   fontWeight: active ? 700 : 500,
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
                 }}
               >
                 {p.label}
@@ -273,8 +288,8 @@ export function WebDeviceFrame({
             color: '#F4F4F5',
             border: '1px solid rgba(255, 255, 255, 0.12)',
             borderRadius: 999,
-            padding: '6px 12px',
-            fontSize: 12,
+            padding: '7px 14px',
+            fontSize: 13,
             fontWeight: 600,
             cursor: 'pointer',
             whiteSpace: 'nowrap',
@@ -286,13 +301,14 @@ export function WebDeviceFrame({
         <span
           style={{
             color: '#71717A',
-            fontSize: 12,
+            fontSize: 13,
             fontVariantNumeric: 'tabular-nums',
             paddingLeft: 4,
+            whiteSpace: 'nowrap',
           }}
         >
           {frameW} × {frameH}
-          {scale < 0.995 ? ` · ${Math.round(scale * 100)}%` : ''}
+          {Math.abs(scale - 1) > 0.01 ? ` · ${Math.round(scale * 100)}%` : ''}
         </span>
       </div>
 
@@ -316,22 +332,26 @@ export function WebDeviceFrame({
             border: '1px solid rgba(255, 255, 255, 0.16)',
             boxShadow:
               '0 28px 80px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
-            transform: scale < 1 ? `scale(${scale})` : undefined,
+            transform: `scale(${scale})`,
             transformOrigin: 'center center',
             boxSizing: 'border-box',
+            transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, transform 240ms ${smooth}`,
           }}
         >
           <iframe
             ref={iframeRef}
             src={iframeUrl}
+            onLoad={() => setIframeLoaded(true)}
             title={`Device preview (${preset.label})`}
             style={{
               width: frameW,
               height: frameH,
               border: 'none',
               borderRadius: preset.radius,
-              backgroundColor: '#000000',
+              backgroundColor: '#09090B',
               display: 'block',
+              opacity: iframeLoaded ? 1 : 0,
+              transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, opacity 180ms ease`,
             }}
           />
         </div>
