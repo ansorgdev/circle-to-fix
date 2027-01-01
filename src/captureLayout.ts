@@ -421,3 +421,128 @@ export function applyPinnedCloneLayout(
     style.setProperty('z-index', entry.zIndex, 'important');
   }
 }
+
+export interface IframeBorderRadiusStyleLike {
+  borderTopLeftRadius?: string;
+  borderTopRightRadius?: string;
+  borderBottomRightRadius?: string;
+  borderBottomLeftRadius?: string;
+}
+
+export interface IframeCompositeGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleX: number;
+  scaleY: number;
+  radii: [number, number, number, number];
+}
+
+function parseCornerRadiusPx(
+  raw: string | undefined,
+  radiusScale: number,
+  minDimension: number
+): number {
+  if (!raw) return 0;
+  const firstToken = raw.trim().split(/\s+/)[0];
+  if (!firstToken) return 0;
+  if (firstToken.endsWith('%')) {
+    const pct = parseFloat(firstToken);
+    if (!Number.isFinite(pct) || pct <= 0) return 0;
+    return (pct / 100) * minDimension;
+  }
+  const px = parseFloat(firstToken);
+  if (!Number.isFinite(px) || px <= 0) return 0;
+  return px * radiusScale;
+}
+
+/**
+ * Computes the on-screen viewport box and scaled, overlap-clamped corner radii
+ * needed to composite a same-origin `<iframe>` snapshot onto the outer canvas.
+ */
+export function computeIframeCompositeGeometry(params: {
+  rect: RectLike;
+  offsetWidth?: number;
+  offsetHeight?: number;
+  borderRadiusStyle?: IframeBorderRadiusStyleLike;
+  viewport: { width: number; height: number };
+}): IframeCompositeGeometry | null {
+  const {
+    rect,
+    offsetWidth = 0,
+    offsetHeight = 0,
+    borderRadiusStyle = {},
+    viewport,
+  } = params;
+
+  if (
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return null;
+  }
+
+  if (
+    rect.left + rect.width <= 0 ||
+    rect.top + rect.height <= 0 ||
+    rect.left >= viewport.width ||
+    rect.top >= viewport.height
+  ) {
+    return null;
+  }
+
+  const scaleX = offsetWidth > 0 ? rect.width / offsetWidth : 1;
+  const scaleY = offsetHeight > 0 ? rect.height / offsetHeight : 1;
+  const radiusScale = Math.min(scaleX, scaleY);
+  const minDim = Math.min(rect.width, rect.height);
+
+  let tl = parseCornerRadiusPx(
+    borderRadiusStyle.borderTopLeftRadius,
+    radiusScale,
+    minDim
+  );
+  let tr = parseCornerRadiusPx(
+    borderRadiusStyle.borderTopRightRadius,
+    radiusScale,
+    minDim
+  );
+  let br = parseCornerRadiusPx(
+    borderRadiusStyle.borderBottomRightRadius,
+    radiusScale,
+    minDim
+  );
+  let bl = parseCornerRadiusPx(
+    borderRadiusStyle.borderBottomLeftRadius,
+    radiusScale,
+    minDim
+  );
+
+  // CSS Backgrounds & Borders Level 3 corner overlap reduction
+  const ratios = [1];
+  if (tl + tr > 0) ratios.push(rect.width / (tl + tr));
+  if (bl + br > 0) ratios.push(rect.width / (bl + br));
+  if (tl + bl > 0) ratios.push(rect.height / (tl + bl));
+  if (tr + br > 0) ratios.push(rect.height / (tr + br));
+  const f = Math.min(...ratios);
+  if (f < 1) {
+    tl *= f;
+    tr *= f;
+    br *= f;
+    bl *= f;
+  }
+
+  return {
+    x: roundPx(rect.left),
+    y: roundPx(rect.top),
+    width: roundPx(rect.width),
+    height: roundPx(rect.height),
+    scaleX: roundPx(scaleX),
+    scaleY: roundPx(scaleY),
+    radii: [roundPx(tl), roundPx(tr), roundPx(br), roundPx(bl)],
+  };
+}

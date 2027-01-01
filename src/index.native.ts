@@ -1,6 +1,7 @@
 export { WebFeedbackOverlay } from './WebFeedbackOverlay';
 export { WebDeviceFrame } from './WebDeviceFrame';
 export type {
+  DeviceFrameSwitcherVisibility,
   FeedbackBounds,
   FeedbackCapturePayload,
   FeedbackElementSummary,

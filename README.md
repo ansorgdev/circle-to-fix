@@ -158,6 +158,7 @@ The command receives these environment variables:
 | `children` | `React.ReactNode` | — | Your app tree. |
 | `enabled` | `boolean` | Dev mode only | Override whether the device frame shell is active. |
 | `storageKey` | `string` | `'@circle_to_fix_device_frame_v1'` | `localStorage` key for persisting preset & orientation. |
+| `switcherVisibility` | `'auto' \| 'always'` | `'auto'` | Controls visibility of the floating `Full / Phone / Tablet` switcher bar in `Full` mode. `'auto'` keeps it visible on short apps, near the top of long pages, and in framed presets, while tucking it away as you scroll down a long page (re-showing on scroll back to top, bottom-center pointer proximity, keyboard focus, or chip interaction). `'always'` keeps it pinned at all scroll positions. |
 
 ---
 

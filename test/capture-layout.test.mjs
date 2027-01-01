@@ -9,6 +9,7 @@ import {
   applyHorizontalAlignmentFix,
   applyRootCaptureLayout,
   computeHorizontalAlignmentFix,
+  computeIframeCompositeGeometry,
   computeRootCaptureLayout,
   isTransparentColor,
   resolvePageBackgroundColor,
@@ -805,3 +806,71 @@ describe(
     });
   }
 );
+
+describe('computeIframeCompositeGeometry', () => {
+  it('scales border-radius proportionally to transformed phone iframe size', () => {
+    // 393×852 phone iframe scaled down to 0.8x inside the morphing bezel
+    const geom = computeIframeCompositeGeometry({
+      rect: { left: 482.8, top: 64.2, width: 314.4, height: 681.6 },
+      offsetWidth: 393,
+      offsetHeight: 852,
+      borderRadiusStyle: {
+        borderTopLeftRadius: '44px',
+        borderTopRightRadius: '44px',
+        borderBottomRightRadius: '44px',
+        borderBottomLeftRadius: '44px',
+      },
+      viewport: { width: 1280, height: 800 },
+    });
+
+    assert.deepEqual(geom, {
+      x: 482.8,
+      y: 64.2,
+      width: 314.4,
+      height: 681.6,
+      scaleX: 0.8,
+      scaleY: 0.8,
+      radii: [35.2, 35.2, 35.2, 35.2],
+    });
+  });
+
+  it('clamps overlapping corner radii and supports percentage radii', () => {
+    const geom = computeIframeCompositeGeometry({
+      rect: { left: 10, top: 20, width: 100, height: 60 },
+      offsetWidth: 100,
+      offsetHeight: 60,
+      borderRadiusStyle: {
+        borderTopLeftRadius: '80px',
+        borderTopRightRadius: '80px',
+        borderBottomRightRadius: '50%',
+        borderBottomLeftRadius: '0px',
+      },
+      viewport: { width: 800, height: 600 },
+    });
+
+    assert.ok(geom);
+    // tl+tr = 160 > width 100 => scale factor f = 100/160 = 0.625 (tl=50, tr=50);
+    // check height constraint too: tr(80)+br(30)=110 > 60 => f = 60/110 = 0.54545...
+    assert.equal(geom.radii[0], 43.64);
+    assert.equal(geom.radii[1], 43.64);
+    assert.equal(geom.radii[2], 16.36);
+    assert.equal(geom.radii[3], 0);
+  });
+
+  it('returns null for zero-sized or completely offscreen iframes', () => {
+    assert.equal(
+      computeIframeCompositeGeometry({
+        rect: { left: 0, top: 0, width: 0, height: 500 },
+        viewport: { width: 1280, height: 800 },
+      }),
+      null
+    );
+    assert.equal(
+      computeIframeCompositeGeometry({
+        rect: { left: 1300, top: 10, width: 393, height: 852 },
+        viewport: { width: 1280, height: 800 },
+      }),
+      null
+    );
+  });
+});

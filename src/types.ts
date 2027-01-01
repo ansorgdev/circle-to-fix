@@ -106,7 +106,19 @@ export interface WebFeedbackOverlayProps {
   copyPromptOnSave?: boolean;
   /** Override whether the overlay is active. Defaults to development mode only. */
   enabled?: boolean;
+  /** Optional z-index override for the overlay container. Defaults to `99999`. */
+  zIndex?: number;
+  /** Optional bottom offset (px) for the floating note dock and toast. */
+  bottomOffset?: number;
+  /**
+   * When `true`, captures visible same-origin iframes in their own viewport and
+   * composites them (with rounded-corner clipping) into the outer screenshot
+   * underneath the red annotation strokes. Defaults to `false`.
+   */
+  compositeIframes?: boolean;
 }
+
+export type DeviceFrameSwitcherVisibility = 'auto' | 'always';
 
 export interface WebDeviceFrameProps {
   children: React.ReactNode;
@@ -114,6 +126,29 @@ export interface WebDeviceFrameProps {
   enabled?: boolean;
   /** localStorage key used to persist selected preset & orientation. */
   storageKey?: string;
+  /**
+   * Controls visibility of the floating bottom-center viewport switcher bar in
+   * `Full` mode.
+   * - `'auto'` (default): always visible in Phone/Tablet presets and near the
+   *   top of `Full` mode (preserving default behavior on short apps); tucks
+   *   away when scrolling down a long page so it never covers content while
+   *   reading, and re-shows on return to top, bottom-center pointer proximity,
+   *   keyboard focus, or switcher interaction.
+   * - `'always'`: keeps the floating switcher bar visible at all scroll positions.
+   */
+  switcherVisibility?: DeviceFrameSwitcherVisibility;
+  /**
+   * Dev-only opt-in allowing an outer `<WebFeedbackOverlay />` to inspect and
+   * capture the device frame chrome outside the framed iframe. Ignored outside
+   * development environments. Defaults to `false`.
+   */
+  allowOuterFeedback?: boolean;
+  /**
+   * Shortcut key forwarded into the framed iframe when `allowOuterFeedback` is
+   * enabled (the complementary modifier key is forwarded up to the outer window).
+   * Defaults to `'Alt'` when `allowOuterFeedback` is enabled.
+   */
+  iframeShortcutKey?: FeedbackShortcutKey;
 }
 
 export const DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE = 'circle-to-fix:shortcut';

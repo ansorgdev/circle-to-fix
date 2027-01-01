@@ -12,8 +12,10 @@ import {
   applyPinnedCloneLayout,
   applyRootCaptureLayout,
   computeHorizontalAlignmentFix,
+  computeIframeCompositeGeometry,
   computeRootCaptureLayout,
   HorizontalAlignmentFix,
+  IframeCompositeGeometry,
   resolvePageBackgroundColor,
 } from './captureLayout';
 import {
@@ -185,16 +187,125 @@ interface CachedParentLayoutInfo {
 const PIN_ATTR = 'data-c2f-pin';
 const ALIGN_ATTR = 'data-c2f-align';
 
-async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const scrollX = window.scrollX || document.documentElement.scrollLeft || 0;
-  const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
-  const scale = Math.min(window.devicePixelRatio || 1, 2);
+interface CompositableIframeEntry {
+  iframe: HTMLIFrameElement;
+  contentDoc: Document;
+  contentWin: Window;
+  geometry: IframeCompositeGeometry;
+}
 
-  const bodyRect = document.body.getBoundingClientRect();
-  const bodyCs = window.getComputedStyle(document.body);
-  const htmlCs = window.getComputedStyle(document.documentElement);
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode screenshot image'));
+    img.src = src;
+  });
+}
+
+function traceRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radii: [number, number, number, number]
+): void {
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, radii);
+    return;
+  }
+  const [tl, tr, br, bl] = radii;
+  ctx.moveTo(x + tl, y);
+  ctx.lineTo(x + w - tr, y);
+  if (tr > 0) ctx.arcTo(x + w, y, x + w, y + tr, tr);
+  ctx.lineTo(x + w, y + h - br);
+  if (br > 0) ctx.arcTo(x + w, y + h, x + w - br, y + h, br);
+  ctx.lineTo(x + bl, y + h);
+  if (bl > 0) ctx.arcTo(x, y + h, x, y + h - bl, bl);
+  ctx.lineTo(x, y + tl);
+  if (tl > 0) ctx.arcTo(x, y, x + tl, y, tl);
+  ctx.closePath();
+}
+
+function collectCompositableIframes(
+  doc: Document,
+  win: Window,
+  viewport: { width: number; height: number }
+): CompositableIframeEntry[] {
+  const results: CompositableIframeEntry[] = [];
+  const iframes = doc.querySelectorAll('iframe');
+  for (let i = 0; i < iframes.length; i++) {
+    const iframe = iframes[i];
+    if (iframe.closest('[data-feedback-ignore="true"]')) continue;
+    const cs = win.getComputedStyle(iframe);
+    if (
+      cs.display === 'none' ||
+      cs.visibility === 'hidden' ||
+      parseFloat(cs.opacity || '1') <= 0
+    ) {
+      continue;
+    }
+
+    const geometry = computeIframeCompositeGeometry({
+      rect: iframe.getBoundingClientRect(),
+      offsetWidth: iframe.offsetWidth,
+      offsetHeight: iframe.offsetHeight,
+      borderRadiusStyle: {
+        borderTopLeftRadius: cs.borderTopLeftRadius,
+        borderTopRightRadius: cs.borderTopRightRadius,
+        borderBottomRightRadius: cs.borderBottomRightRadius,
+        borderBottomLeftRadius: cs.borderBottomLeftRadius,
+      },
+      viewport,
+    });
+    if (!geometry) continue;
+
+    try {
+      const contentDoc = iframe.contentDocument;
+      const contentWin = iframe.contentWindow;
+      if (
+        !contentDoc?.body ||
+        !contentWin ||
+        !contentWin.location.href ||
+        contentWin.location.href === 'about:blank' ||
+        contentWin.location.origin !== win.location.origin
+      ) {
+        continue;
+      }
+      results.push({ iframe, contentDoc, contentWin, geometry });
+    } catch {
+      // Cross-origin iframe — cannot access contentDocument
+    }
+  }
+  return results;
+}
+
+async function captureDocumentToPng(
+  doc: Document,
+  win: Window,
+  options: { scale?: number; skipElements?: Set<Element> } = {}
+): Promise<string> {
+  const vw = win.innerWidth;
+  const vh = win.innerHeight;
+  const scrollX = win.scrollX || doc.documentElement.scrollLeft || 0;
+  const scrollY = win.scrollY || doc.documentElement.scrollTop || 0;
+  const scale = options.scale ?? Math.min(win.devicePixelRatio || 1, 2);
+
+  const winGlobals = win as Window & typeof globalThis;
+  const HtmlElementCtor = winGlobals.HTMLElement;
+  const ElementCtor = winGlobals.Element;
+  const isHtmlElement = (node: unknown): node is HTMLElement =>
+    (typeof HtmlElementCtor === 'function' && node instanceof HtmlElementCtor) ||
+    (typeof HTMLElement !== 'undefined' && node instanceof HTMLElement);
+  const isElement = (node: unknown): node is Element =>
+    (typeof ElementCtor === 'function' && node instanceof ElementCtor) ||
+    (typeof Element !== 'undefined' && node instanceof Element);
+
+  const bodyRect = doc.body.getBoundingClientRect();
+  const bodyCs = win.getComputedStyle(doc.body);
+  const htmlCs = win.getComputedStyle(doc.documentElement);
   const bodyBorder = {
     top: parseFloat(bodyCs.borderTopWidth) || 0,
     left: parseFloat(bodyCs.borderLeftWidth) || 0,
@@ -227,8 +338,8 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
     const cached = parentCache.get(parent);
     if (cached) return cached;
     const rect =
-      parent === document.body ? bodyRect : parent.getBoundingClientRect();
-    const cs = parent === document.body ? bodyCs : window.getComputedStyle(parent);
+      parent === doc.body ? bodyRect : parent.getBoundingClientRect();
+    const cs = parent === doc.body ? bodyCs : win.getComputedStyle(parent);
     const info: CachedParentLayoutInfo = { rect, cs };
     const display = cs.display;
     if (display === 'flex' || display === 'inline-flex') {
@@ -237,9 +348,9 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
         let count = 0;
         for (let j = 0; j < parent.children.length; j++) {
           const sibling = parent.children[j];
-          if (!(sibling instanceof HTMLElement)) continue;
+          if (!isHtmlElement(sibling)) continue;
           if (sibling.dataset?.feedbackIgnore === 'true') continue;
-          const sibCs = window.getComputedStyle(sibling);
+          const sibCs = win.getComputedStyle(sibling);
           if (
             sibCs.display === 'none' ||
             sibCs.position === 'absolute' ||
@@ -260,9 +371,9 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
       let hasFloat = false;
       for (let j = 0; j < parent.children.length; j++) {
         const sibling = parent.children[j];
-        if (!(sibling instanceof HTMLElement)) continue;
+        if (!isHtmlElement(sibling)) continue;
         if (sibling.dataset?.feedbackIgnore === 'true') continue;
-        const sibCs = window.getComputedStyle(sibling);
+        const sibCs = win.getComputedStyle(sibling);
         if (sibCs.float && sibCs.float !== 'none' && sibCs.display !== 'none') {
           hasFloat = true;
           break;
@@ -276,13 +387,13 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
 
   let nextPinId = 0;
   let nextAlignId = 0;
-  const allElements = document.body.querySelectorAll('*');
+  const allElements = doc.body.querySelectorAll('*');
   for (let i = 0; i < allElements.length; i++) {
     const node = allElements[i];
-    if (!(node instanceof HTMLElement)) continue;
+    if (!isHtmlElement(node)) continue;
     if (node.closest('[data-feedback-ignore="true"]')) continue;
 
-    const cs = window.getComputedStyle(node);
+    const cs = win.getComputedStyle(node);
     if (cs.display === 'none') continue;
 
     let isPinned = false;
@@ -328,7 +439,7 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
     }
 
     const parent = node.parentElement;
-    if (!(parent instanceof HTMLElement)) continue;
+    if (!isHtmlElement(parent)) continue;
     const parentInfo = getParentInfo(parent);
     const parentDisplay = parentInfo.cs.display;
     const isCandidateParent =
@@ -361,9 +472,8 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
     }
   }
 
-  let baseDataUrl: string;
   try {
-    baseDataUrl = await domToPng(document.body, {
+    return await domToPng(doc.body, {
       width: vw,
       height: vh,
       scale,
@@ -377,7 +487,7 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
           }
         : {}),
       onCloneNode: (clonedRoot) => {
-        if (!(clonedRoot instanceof HTMLElement)) {
+        if (!isHtmlElement(clonedRoot)) {
           return;
         }
         applyRootCaptureLayout(clonedRoot.style, rootLayout);
@@ -386,18 +496,18 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
           const clonedEl = clonedRoot.querySelector(
             `[${ALIGN_ATTR}="${alignId}"]`
           );
-          if (!(clonedEl instanceof HTMLElement)) continue;
+          if (!isHtmlElement(clonedEl)) continue;
           clonedEl.removeAttribute(ALIGN_ATTR);
           applyHorizontalAlignmentFix(clonedEl.style, entry.fix);
         }
 
         for (const [pinId, entry] of pinnedEntries) {
           const clonedEl = clonedRoot.querySelector(`[${PIN_ATTR}="${pinId}"]`);
-          if (!(clonedEl instanceof HTMLElement)) continue;
+          if (!isHtmlElement(clonedEl)) continue;
           clonedEl.removeAttribute(PIN_ATTR);
 
           if (entry.position === 'sticky' && clonedEl.parentElement) {
-            const spacer = document.createElement('div');
+            const spacer = doc.createElement('div');
             spacer.style.width = `${entry.width}px`;
             spacer.style.height = `${entry.height}px`;
             spacer.style.flexShrink = '0';
@@ -411,10 +521,13 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
         }
       },
       filter: (node) => {
-        if (node instanceof Element && node.tagName === 'NOSCRIPT') {
+        if (options.skipElements && isElement(node) && options.skipElements.has(node)) {
           return false;
         }
-        if (node instanceof HTMLElement && node.dataset?.feedbackIgnore === 'true') {
+        if (isElement(node) && node.tagName === 'NOSCRIPT') {
+          return false;
+        }
+        if (isHtmlElement(node) && node.dataset?.feedbackIgnore === 'true') {
           return false;
         }
         return true;
@@ -429,13 +542,43 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
     }
     pinnedElements.clear();
   }
+}
 
-  const img = new Image();
-  await new Promise<void>((resolve, reject) => {
-    img.onload = () => resolve();
-    img.onerror = () => reject(new Error('Failed to decode screenshot image'));
-    img.src = baseDataUrl;
-  });
+async function captureAnnotatedPng(
+  strokes: Stroke[],
+  options: { compositeIframes?: boolean } = {}
+): Promise<string> {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const scale = Math.min(window.devicePixelRatio || 1, 2);
+
+  const compositableIframes = options.compositeIframes
+    ? collectCompositableIframes(document, window, { width: vw, height: vh })
+    : [];
+  const skipElements =
+    compositableIframes.length > 0
+      ? new Set<Element>(compositableIframes.map((entry) => entry.iframe))
+      : undefined;
+
+  const [baseDataUrl, iframeCaptures] = await Promise.all([
+    captureDocumentToPng(document, window, { scale, skipElements }),
+    Promise.allSettled(
+      compositableIframes.map(async (entry) => {
+        const iframeScale = Math.min(
+          Math.max(scale * Math.max(entry.geometry.scaleX, entry.geometry.scaleY), 1),
+          2
+        );
+        const dataUrl = await captureDocumentToPng(
+          entry.contentDoc,
+          entry.contentWin,
+          { scale: iframeScale }
+        );
+        return { geometry: entry.geometry, dataUrl };
+      })
+    ),
+  ]);
+
+  const img = await loadImage(baseDataUrl);
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(vw * scale);
@@ -443,8 +586,40 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
   const ctx = canvas.getContext('2d');
   if (!ctx) return baseDataUrl;
 
+  // 1. Draw the outer document screenshot
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
+  // 2. Composite captured same-origin iframes (e.g. phone preview) underneath the red strokes
+  for (const settled of iframeCaptures) {
+    if (settled.status !== 'fulfilled') continue;
+    const { geometry, dataUrl } = settled.value;
+    try {
+      const iframeImg = await loadImage(dataUrl);
+      ctx.save();
+      ctx.scale(scale, scale);
+      traceRoundedRectPath(
+        ctx,
+        geometry.x,
+        geometry.y,
+        geometry.width,
+        geometry.height,
+        geometry.radii
+      );
+      ctx.clip();
+      ctx.drawImage(
+        iframeImg,
+        geometry.x,
+        geometry.y,
+        geometry.width,
+        geometry.height
+      );
+      ctx.restore();
+    } catch {
+      // Ignore individual iframe decode failures so the outer capture still succeeds
+    }
+  }
+
+  // 3. Draw annotation strokes LAST across the full viewport so circles are never cut off
   ctx.save();
   ctx.scale(scale, scale);
   ctx.lineCap = 'round';
@@ -520,8 +695,12 @@ export function WebFeedbackOverlay({
   onCapture,
   copyPromptOnSave = true,
   enabled = isDevEnvironment(),
+  zIndex = 99999,
+  bottomOffset: bottomOffsetProp,
+  compositeIframes = false,
 }: WebFeedbackOverlayProps = {}) {
-  const { bottomOffset } = useContext(DeviceFrameContext);
+  const { bottomOffset: ctxBottomOffset } = useContext(DeviceFrameContext);
+  const bottomOffset = bottomOffsetProp ?? ctxBottomOffset;
   const [frameRadius, setFrameRadius] = useState(0);
   const [shortcutHeld, setShortcutHeld] = useState(false);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
@@ -570,6 +749,10 @@ export function WebFeedbackOverlay({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === shortcutKey) {
         if (!isEditableTarget(e.target)) {
+          if (e.key === 'Alt' && !e.ctrlKey && !e.metaKey) {
+            // Prevent Windows browsers from moving keyboard focus to the menu bar on Alt release
+            e.preventDefault();
+          }
           setShortcutHeld(true);
         }
         return;
@@ -585,6 +768,14 @@ export function WebFeedbackOverlay({
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === shortcutKey) {
+        if (
+          e.key === 'Alt' &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !isEditableTarget(e.target)
+        ) {
+          e.preventDefault();
+        }
         setShortcutHeld(false);
       }
     };
@@ -707,7 +898,9 @@ export function WebFeedbackOverlay({
       let imageDataUrl: string | null = null;
       let captureError: string | null = null;
       try {
-        imageDataUrl = await captureAnnotatedPng(strokes);
+        imageDataUrl = await captureAnnotatedPng(strokes, {
+          compositeIframes,
+        });
       } catch (captureErr) {
         captureError =
           captureErr instanceof Error
@@ -853,7 +1046,7 @@ export function WebFeedbackOverlay({
         } else {
           showToast(
             'err',
-            'Cannot reach feedback server (not running or blocked by CORS) — run: npx circle-to-fix'
+            `Cannot reach feedback server at ${resolvedEndpoint} (not running or blocked by CORS) — run: npx circle-to-fix`
           );
         }
       } else {
@@ -862,7 +1055,7 @@ export function WebFeedbackOverlay({
     } finally {
       setSaving(false);
     }
-  }, [clearAll, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes, token]);
+  }, [clearAll, compositeIframes, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes, token]);
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),
@@ -890,7 +1083,7 @@ export function WebFeedbackOverlay({
       style={{
         position: 'fixed',
         inset: 0,
-        zIndex: 99999,
+        zIndex,
         pointerEvents: 'none',
         userSelect: 'none',
       }}
