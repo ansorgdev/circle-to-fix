@@ -7,6 +7,11 @@ export interface FeedbackBounds {
   height: number;
 }
 
+export interface FeedbackComponentInfo {
+  name: string;
+  source?: string;
+}
+
 export interface FeedbackElementSummary {
   tag: string;
   role: string | null;
@@ -14,6 +19,22 @@ export interface FeedbackElementSummary {
   testId: string | null;
   text: string | null;
   rect: FeedbackBounds;
+  selector?: string;
+  classes?: string[];
+  component?: FeedbackComponentInfo;
+  styles?: Record<string, string>;
+}
+
+export interface FeedbackGapSummary {
+  between: [string, string];
+  axis: 'x' | 'y';
+  px: number;
+}
+
+export interface FeedbackDesignContext {
+  page?: Record<string, string>;
+  cssVars?: Record<string, string>;
+  nearbyGaps?: FeedbackGapSummary[];
 }
 
 export interface FeedbackViewport {
@@ -31,6 +52,15 @@ export interface FeedbackRecord {
   bounds: FeedbackBounds | null;
   strokeCount: number;
   elementsUnderCircle: FeedbackElementSummary[];
+  designContext?: FeedbackDesignContext | null;
+  previousCapture?: {
+    id: string;
+    createdAt: string | null;
+    note: string;
+    gitHead?: string | null;
+  };
+  gitHead?: string | null;
+  gitChanges?: string[];
   viewport: FeedbackViewport | null;
   url: string | null;
   appState: Record<string, unknown> | null;
@@ -44,6 +74,7 @@ export interface FeedbackCapturePayload {
   bounds: FeedbackBounds | null;
   strokeCount: number;
   elementsUnderCircle: FeedbackElementSummary[];
+  designContext?: FeedbackDesignContext | null;
   viewport: FeedbackViewport;
   url: string;
   appState: Record<string, unknown> | null;
@@ -52,6 +83,8 @@ export interface FeedbackCapturePayload {
 export interface WebFeedbackOverlayProps {
   /** Local feedback receiver endpoint. Defaults to `http://127.0.0.1:4545/feedback`. */
   endpoint?: string;
+  /** Optional session token sent via `X-Feedback-Token` header (printed by `npx circle-to-fix` on startup). */
+  token?: string;
   /** Modifier key held while drawing circles. Defaults to `'Shift'`. */
   shortcutKey?: FeedbackShortcutKey;
   /** Optional callback returning app-specific state to attach to each feedback JSON record. */
@@ -80,17 +113,62 @@ export interface WebDeviceFrameProps {
 }
 
 export const DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE = 'circle-to-fix:shortcut';
+export const DEVICE_FRAME_CLEAR_MESSAGE_TYPE = 'circle-to-fix:clear';
+export const DEVICE_FRAME_RADIUS_MESSAGE_TYPE = 'circle-to-fix:frame-radius';
+
+declare global {
+  interface ImportMeta {
+    readonly env?: {
+      readonly PROD?: boolean;
+      readonly DEV?: boolean;
+      readonly MODE?: string;
+      readonly VITE_CIRCLE_TO_FIX_TOKEN?: string;
+      readonly [key: string]: unknown;
+    };
+  }
+}
+
+declare const __DEV__: boolean | undefined;
+declare const process:
+  | { env?: Record<string, string | undefined> }
+  | undefined;
 
 export function isDevEnvironment(): boolean {
-  const g = globalThis as {
-    __DEV__?: unknown;
-    process?: { env?: { NODE_ENV?: string } };
-  };
-  if (typeof g.__DEV__ !== 'undefined') {
-    return Boolean(g.__DEV__);
+  // React Native / Expo (__DEV__)
+  if (typeof __DEV__ !== 'undefined') {
+    return Boolean(__DEV__);
   }
-  if (g.process?.env?.NODE_ENV) {
-    return g.process.env.NODE_ENV !== 'production';
+  // Vite / Astro / ESM bundlers (literal import.meta.env checks for static replacement)
+  try {
+    if (
+      typeof import.meta !== 'undefined' &&
+      typeof import.meta.env !== 'undefined'
+    ) {
+      if (typeof import.meta.env.PROD === 'boolean') {
+        return !import.meta.env.PROD;
+      }
+      if (typeof import.meta.env.DEV === 'boolean') {
+        return import.meta.env.DEV;
+      }
+      if (typeof import.meta.env.MODE === 'string') {
+        return import.meta.env.MODE !== 'production';
+      }
+    }
+  } catch {
+    // ignore
   }
-  return true;
+  // Next.js / CRA / Node / Webpack (literal process.env.NODE_ENV for static replacement)
+  try {
+    if (
+      typeof process !== 'undefined' &&
+      typeof process.env !== 'undefined' &&
+      typeof process.env.NODE_ENV === 'string'
+    ) {
+      return process.env.NODE_ENV !== 'production';
+    }
+  } catch {
+    // ignore
+  }
+  // Fail closed: never render the dev overlay when dev mode cannot be confirmed
+  return false;
 }

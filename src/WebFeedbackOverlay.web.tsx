@@ -1,13 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { domToPng } from 'modern-screenshot';
 import {
+  buildAgentPromptText,
+  collectDesignContext,
+  collectElementsInBounds,
+  computePinnedElementOffset,
+} from './designContext';
+import { DeviceFrameContext } from './frameContext';
+import {
+  DEVICE_FRAME_CLEAR_MESSAGE_TYPE,
+  DEVICE_FRAME_RADIUS_MESSAGE_TYPE,
   DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE,
   FeedbackBounds,
   FeedbackCapturePayload,
-  FeedbackElementSummary,
   WebFeedbackOverlayProps,
   isDevEnvironment,
 } from './types';
+
+declare const process:
+  | { env?: Record<string, string | undefined> }
+  | undefined;
 
 interface Point {
   x: number;
@@ -17,6 +36,37 @@ interface Point {
 type Stroke = Point[];
 
 const DEFAULT_FEEDBACK_ENDPOINT = 'http://127.0.0.1:4545/feedback';
+
+function readEnvToken(): string | undefined {
+  try {
+    if (
+      typeof import.meta !== 'undefined' &&
+      typeof import.meta.env !== 'undefined'
+    ) {
+      const viteToken = import.meta.env.VITE_CIRCLE_TO_FIX_TOKEN;
+      if (typeof viteToken === 'string' && viteToken.trim()) {
+        return viteToken.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof process !== 'undefined' && typeof process.env !== 'undefined') {
+      const candidate =
+        process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN ||
+        process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN ||
+        process.env.REACT_APP_CIRCLE_TO_FIX_TOKEN ||
+        process.env.VITE_CIRCLE_TO_FIX_TOKEN;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -70,72 +120,138 @@ function computeBounds(strokes: Stroke[]): FeedbackBounds | null {
   };
 }
 
-function collectElementsInBounds(bounds: FeedbackBounds): FeedbackElementSummary[] {
-  const results: FeedbackElementSummary[] = [];
-  const seen = new Set<HTMLElement>();
-
-  const cols = 3;
-  const rows = 3;
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const px = bounds.x + (bounds.width * (c + 0.5)) / cols;
-      const py = bounds.y + (bounds.height * (r + 0.5)) / rows;
-      const stack = document.elementsFromPoint(px, py);
-      for (const el of stack) {
-        if (!(el instanceof HTMLElement)) continue;
-        if (el.closest('[data-feedback-ignore="true"]')) continue;
-        if (el === document.body || el === document.documentElement) continue;
-        if (seen.has(el)) continue;
-
-        const ariaLabel = el.getAttribute('aria-label');
-        const role = el.getAttribute('role');
-        const testId = el.getAttribute('data-testid');
-        const rawText = (el.innerText || '').trim().replace(/\s+/g, ' ');
-        const text = rawText.length > 0 && rawText.length <= 80 ? rawText : null;
-
-        if (!ariaLabel && !role && !testId && !text) continue;
-
-        seen.add(el);
-        const rect = el.getBoundingClientRect();
-        results.push({
-          tag: el.tagName.toLowerCase(),
-          role,
-          ariaLabel,
-          testId,
-          text,
-          rect: {
-            x: Math.round(rect.left),
-            y: Math.round(rect.top),
-            width: Math.round(rect.width),
-            height: Math.round(rect.height),
-          },
-        });
-        if (results.length >= 8) return results;
-      }
-    }
-  }
-  return results;
+interface PinnedCloneEntry {
+  el: HTMLElement;
+  position: 'fixed' | 'sticky';
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  zIndex: string;
 }
+
+const PIN_ATTR = 'data-c2f-pin';
 
 async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  const scrollX = window.scrollX || document.documentElement.scrollLeft || 0;
+  const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
   const scale = Math.min(window.devicePixelRatio || 1, 2);
 
-  const baseDataUrl = await domToPng(document.body, {
-    width: vw,
-    height: vh,
-    scale,
-    filter: (node) => {
-      if (node instanceof Element && node.tagName === 'NOSCRIPT') {
-        return false;
+  // When scrolled, translating the cloned <body> shifts `position: fixed` and stuck
+  // `position: sticky` elements out of the viewport. Pin them back to their live
+  // viewport coordinates inside the cloned tree.
+  const pinnedEntries = new Map<string, PinnedCloneEntry>();
+  if (scrollX !== 0 || scrollY !== 0) {
+    const bodyRect = document.body.getBoundingClientRect();
+    const bodyCs = window.getComputedStyle(document.body);
+    const bodyBorder = {
+      top: parseFloat(bodyCs.borderTopWidth) || 0,
+      left: parseFloat(bodyCs.borderLeftWidth) || 0,
+    };
+    let nextPinId = 0;
+    const allElements = document.body.querySelectorAll('*');
+    for (let i = 0; i < allElements.length; i++) {
+      const node = allElements[i];
+      if (!(node instanceof HTMLElement)) continue;
+      if (node.closest('[data-feedback-ignore="true"]')) continue;
+      if (node.parentElement?.closest(`[${PIN_ATTR}]`)) continue;
+
+      const cs = window.getComputedStyle(node);
+      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+
+      const rect = node.getBoundingClientRect();
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        rect.bottom <= 0 ||
+        rect.top >= vh ||
+        rect.right <= 0 ||
+        rect.left >= vw
+      ) {
+        continue;
       }
-      if (node instanceof HTMLElement && node.dataset?.feedbackIgnore === 'true') {
-        return false;
-      }
-      return true;
-    },
-  });
+
+      const pinId = String(++nextPinId);
+      node.setAttribute(PIN_ATTR, pinId);
+      const offset = computePinnedElementOffset(rect, bodyRect, bodyBorder);
+      pinnedEntries.set(pinId, {
+        el: node,
+        position: cs.position,
+        ...offset,
+        zIndex: cs.zIndex,
+      });
+    }
+  }
+
+  let baseDataUrl: string;
+  try {
+    baseDataUrl = await domToPng(document.body, {
+      width: vw,
+      height: vh,
+      scale,
+      ...(scrollX !== 0 || scrollY !== 0
+        ? {
+            style: {
+              transform: `translate(${-scrollX}px, ${-scrollY}px)`,
+              transformOrigin: 'top left',
+            },
+            onCloneNode: (clonedRoot) => {
+              if (pinnedEntries.size === 0 || !(clonedRoot instanceof HTMLElement)) {
+                return;
+              }
+              for (const [pinId, entry] of pinnedEntries) {
+                const clonedEl = clonedRoot.querySelector(
+                  `[${PIN_ATTR}="${pinId}"]`
+                );
+                if (!(clonedEl instanceof HTMLElement)) continue;
+                clonedEl.removeAttribute(PIN_ATTR);
+
+                if (entry.position === 'sticky' && clonedEl.parentElement) {
+                  const spacer = document.createElement('div');
+                  spacer.style.width = `${entry.width}px`;
+                  spacer.style.height = `${entry.height}px`;
+                  spacer.style.flexShrink = '0';
+                  spacer.style.visibility = 'hidden';
+                  spacer.style.pointerEvents = 'none';
+                  clonedEl.parentElement.insertBefore(spacer, clonedEl);
+                }
+
+                clonedRoot.appendChild(clonedEl);
+                clonedEl.style.position = 'fixed';
+                clonedEl.style.top = `${entry.top}px`;
+                clonedEl.style.left = `${entry.left}px`;
+                clonedEl.style.right = 'auto';
+                clonedEl.style.bottom = 'auto';
+                clonedEl.style.width = `${entry.width}px`;
+                clonedEl.style.height = `${entry.height}px`;
+                clonedEl.style.boxSizing = 'border-box';
+                clonedEl.style.margin = '0';
+                clonedEl.style.transform = 'none';
+                if (entry.zIndex && entry.zIndex !== 'auto') {
+                  clonedEl.style.zIndex = entry.zIndex;
+                }
+              }
+            },
+          }
+        : {}),
+      filter: (node) => {
+        if (node instanceof Element && node.tagName === 'NOSCRIPT') {
+          return false;
+        }
+        if (node instanceof HTMLElement && node.dataset?.feedbackIgnore === 'true') {
+          return false;
+        }
+        return true;
+      },
+    });
+  } finally {
+    for (const entry of pinnedEntries.values()) {
+      entry.el.removeAttribute(PIN_ATTR);
+    }
+  }
 
   const img = new Image();
   await new Promise<void>((resolve, reject) => {
@@ -197,34 +313,14 @@ function buildFallbackAgentPrompt(
   result: { id?: string; imageFile?: string | null; metaFile?: string | null },
   payload: FeedbackCapturePayload
 ): string {
-  const id = result.id ?? 'latest';
-  const metaFile = result.metaFile ?? '.feedback/latest.json';
-  const lines = [
-    payload.note
-      ? `UI feedback #${id}: "${payload.note}"`
-      : `UI feedback #${id}: Fix the circled UI issue.`,
-    result.imageFile
-      ? `Inspect annotated screenshot ${result.imageFile} and metadata ${metaFile}, then fix the circled issue.`
-      : `Inspect metadata ${metaFile}, then fix the circled issue.`,
-  ];
-
-  const hints = payload.elementsUnderCircle.slice(0, 3).map((el) => {
-    const attrs: string[] = [];
-    if (el.testId) attrs.push(`data-testid="${el.testId}"`);
-    if (el.ariaLabel) attrs.push(`aria-label="${el.ariaLabel}"`);
-    if (el.role) attrs.push(`role="${el.role}"`);
-    const head = attrs.length > 0 ? `<${el.tag} ${attrs.join(' ')}>` : `<${el.tag}>`;
-    if (el.text) {
-      const clipped = el.text.length > 48 ? `${el.text.slice(0, 47)}…` : el.text;
-      return `${head} "${clipped}"`;
-    }
-    return head;
+  return buildAgentPromptText({
+    id: result.id,
+    note: payload.note,
+    imageFile: result.imageFile,
+    metaFile: result.metaFile,
+    elementsUnderCircle: payload.elementsUnderCircle,
+    designContext: payload.designContext,
   });
-  if (hints.length > 0) {
-    lines.push(`Circled elements: ${hints.join('; ')}`);
-  }
-
-  return lines.join('\n');
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -241,28 +337,48 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 export function WebFeedbackOverlay({
   endpoint = DEFAULT_FEEDBACK_ENDPOINT,
+  token,
   shortcutKey = 'Shift',
   getAppState,
   onCapture,
   copyPromptOnSave = true,
   enabled = isDevEnvironment(),
 }: WebFeedbackOverlayProps = {}) {
+  const { bottomOffset } = useContext(DeviceFrameContext);
+  const [frameRadius, setFrameRadius] = useState(0);
   const [shortcutHeld, setShortcutHeld] = useState(false);
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const [activeStroke, setActiveStroke] = useState<Stroke | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [toast, setToast] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+    copyPrompt?: string;
+  } | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === 'undefined' ? 1280 : window.innerWidth
+  );
 
-  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDrawingRef = useRef(false);
+  const strokesRef = useRef<Stroke[]>(strokes);
+  const activeStrokeRef = useRef<Stroke | null>(activeStroke);
+  strokesRef.current = strokes;
+  activeStrokeRef.current = activeStroke;
 
-  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
-    setToast({ kind, text });
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
-  }, []);
+  const showToast = useCallback(
+    (kind: 'ok' | 'err', text: string, copyPrompt?: string) => {
+      setToast({ kind, text, copyPrompt });
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(
+        () => setToast(null),
+        copyPrompt ? 8000 : 4500
+      );
+    },
+    []
+  );
 
   const clearAll = useCallback(() => {
     setStrokes([]);
@@ -281,7 +397,10 @@ export function WebFeedbackOverlay({
         }
         return;
       }
-      if (e.key === 'Escape' && (strokes.length > 0 || activeStroke)) {
+      if (
+        e.key === 'Escape' &&
+        (strokesRef.current.length > 0 || activeStrokeRef.current !== null)
+      ) {
         e.preventDefault();
         clearAll();
       }
@@ -303,11 +422,25 @@ export function WebFeedbackOverlay({
 
     const onMessage = (e: MessageEvent) => {
       if (e.origin !== window.location.origin) return;
-      const msg = e.data as { type?: string; key?: string; held?: boolean } | null;
+      const msg = e.data as {
+        type?: string;
+        key?: string;
+        held?: boolean;
+        radius?: number;
+      } | null;
       if (msg?.type === DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE) {
         if (msg.key && msg.key !== shortcutKey) return;
         if (msg.held && isEditableTarget(document.activeElement)) return;
         setShortcutHeld(Boolean(msg.held));
+      } else if (msg?.type === DEVICE_FRAME_CLEAR_MESSAGE_TYPE) {
+        setShortcutHeld(false);
+        clearAll();
+      } else if (
+        msg?.type === DEVICE_FRAME_RADIUS_MESSAGE_TYPE &&
+        typeof msg.radius === 'number' &&
+        Number.isFinite(msg.radius)
+      ) {
+        setFrameRadius(Math.max(0, msg.radius));
       }
     };
 
@@ -321,7 +454,14 @@ export function WebFeedbackOverlay({
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('message', onMessage);
     };
-  }, [activeStroke, clearAll, enabled, shortcutKey, strokes.length]);
+  }, [clearAll, enabled, shortcutKey]);
+
+  useEffect(() => {
+    if (!enabled || typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [enabled]);
 
   useEffect(() => {
     return () => {
@@ -383,6 +523,7 @@ export function WebFeedbackOverlay({
     try {
       const bounds = computeBounds(strokes);
       const elementsUnderCircle = bounds ? collectElementsInBounds(bounds) : [];
+      const designContext = bounds ? collectDesignContext(bounds) : null;
 
       let imageDataUrl: string | null = null;
       let captureError: string | null = null;
@@ -417,6 +558,7 @@ export function WebFeedbackOverlay({
         bounds,
         strokeCount: strokes.length,
         elementsUnderCircle,
+        designContext,
         viewport: {
           width: window.innerWidth,
           height: window.innerHeight,
@@ -438,35 +580,48 @@ export function WebFeedbackOverlay({
         return;
       }
 
+      const resolvedToken = token ?? readEnvToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (resolvedToken) {
+        headers['X-Feedback-Token'] = resolvedToken;
+      }
+
       const resp = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
       });
 
-      if (!resp.ok) {
-        throw new Error(`Server responded ${resp.status}`);
-      }
-      const result = (await resp.json()) as {
-        ok: boolean;
+      const result = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
         id?: string;
         imageFile?: string | null;
         metaFile?: string | null;
         agentPrompt?: string;
         forwardedToT3?: boolean;
-      };
-      if (!result.ok) {
-        throw new Error('Feedback server rejected payload');
+        t3Error?: string;
+      } | null;
+
+      if (!resp.ok || !result?.ok) {
+        const serverMsg =
+          typeof result?.error === 'string' && result.error.trim()
+            ? result.error.trim()
+            : `Server responded ${resp.status}`;
+        throw new Error(serverMsg);
       }
 
       const idLabel = `#${result.id ?? '?'}`;
+      const promptText =
+        typeof result.agentPrompt === 'string' && result.agentPrompt.trim()
+          ? result.agentPrompt
+          : buildFallbackAgentPrompt(result, payload);
+
       let copiedPrompt = false;
       if (copyPromptOnSave && !result.forwardedToT3) {
-        const promptToCopy =
-          typeof result.agentPrompt === 'string' && result.agentPrompt.trim()
-            ? result.agentPrompt
-            : buildFallbackAgentPrompt(result, payload);
-        copiedPrompt = await copyTextToClipboard(promptToCopy);
+        copiedPrompt = await copyTextToClipboard(promptText);
       }
 
       clearAll();
@@ -476,6 +631,12 @@ export function WebFeedbackOverlay({
           captureError
             ? `Sent ${idLabel} to T3 Code (metadata only)`
             : `Sent ${idLabel} to T3 Code`
+        );
+      } else if (result.t3Error) {
+        showToast(
+          'err',
+          `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`,
+          copiedPrompt ? undefined : promptText
         );
       } else if (copiedPrompt) {
         showToast(
@@ -488,22 +649,41 @@ export function WebFeedbackOverlay({
         showToast(
           'ok',
           captureError
-            ? `Saved ${idLabel} to .feedback/ (metadata only — screenshot failed)`
-            : `Saved ${idLabel} to .feedback/`
+            ? `Saved ${idLabel} to .feedback/ (metadata only)`
+            : `Saved ${idLabel} to .feedback/`,
+          copyPromptOnSave ? promptText : undefined
         );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save';
-      showToast(
-        'err',
-        msg.toLowerCase().includes('fetch')
-          ? 'Feedback server not running — run: npx circle-to-fix'
-          : `Save failed: ${msg}`
-      );
+      const lower = msg.toLowerCase();
+      const isNetworkError =
+        lower.includes('fetch') || lower.includes('load failed') || lower.includes('network');
+      if (isNetworkError) {
+        const pageHost = window.location.hostname;
+        const isLocalPage =
+          pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost === '::1';
+        const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
+          endpoint
+        );
+        if (!isLocalPage && isLocalEndpoint) {
+          showToast(
+            'err',
+            `Cannot reach ${endpoint} from ${pageHost} — pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+          );
+        } else {
+          showToast(
+            'err',
+            'Cannot reach feedback server (not running or blocked by CORS) — run: npx circle-to-fix'
+          );
+        }
+      } else {
+        showToast('err', `Save failed: ${msg}`);
+      }
     } finally {
       setSaving(false);
     }
-  }, [clearAll, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes]);
+  }, [clearAll, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes, token]);
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),
@@ -523,6 +703,7 @@ export function WebFeedbackOverlay({
 
   const canDraw = shortcutHeld;
   const hasStrokes = strokes.length > 0;
+  const isCompact = viewportWidth < 520;
 
   return (
     <div
@@ -580,18 +761,19 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            top: 22,
+            top: isCompact ? 12 : 20,
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
             alignItems: 'center',
-            gap: 10,
+            gap: isCompact ? 8 : 10,
             backgroundColor: 'rgba(12, 12, 16, 0.94)',
             color: '#FFFFFF',
             border: '1px solid rgba(255, 45, 85, 0.75)',
             borderRadius: 999,
-            padding: '10px 20px',
-            fontSize: 14,
+            padding: isCompact ? '8px 14px' : '11px 22px',
+            fontSize: isCompact ? 12.5 : 15,
+            lineHeight: 1.35,
             fontWeight: 600,
             letterSpacing: '-0.01em',
             fontFamily: 'system-ui, -apple-system, sans-serif',
@@ -600,53 +782,73 @@ export function WebFeedbackOverlay({
             backdropFilter: 'blur(14px)',
             pointerEvents: 'none',
             maxWidth: 'calc(100vw - 24px)',
+            whiteSpace: isCompact ? 'normal' : 'nowrap',
             textAlign: 'center',
           }}
         >
           <span
             style={{
-              width: 9,
-              height: 9,
+              width: isCompact ? 8 : 9,
+              height: isCompact ? 8 : 9,
               borderRadius: 999,
               backgroundColor: '#FF2D55',
               boxShadow: '0 0 10px rgba(255, 45, 85, 0.9)',
               flexShrink: 0,
             }}
           />
-          {shortcutKey} held — drag to circle what needs changing
+          {isCompact
+            ? `${shortcutKey} held — drag to circle`
+            : `${shortcutKey} held — drag to circle what needs changing`}
         </div>
       )}
 
       {/* Floating note & save dock once at least one circle is drawn */}
-      {hasStrokes && (
+      {hasStrokes && (() => {
+        const dockPadding = isCompact ? 12 : 10;
+        const dockRadiusPx = isCompact ? Math.max(22, frameRadius - 16) : 20;
+        const dockRadius = `${dockRadiusPx}px`;
+        const innerRadius = isCompact
+          ? `${Math.max(8, dockRadiusPx - dockPadding)}px`
+          : '10px';
+        return (
         <div
           style={{
             position: 'fixed',
-            ...(dockAtTop ? { top: 20 } : { bottom: 24 }),
+            ...(dockAtTop
+              ? { top: isCompact ? 16 : 20 }
+              : {
+                  bottom: bottomOffset + (isCompact ? 16 : 22),
+                }),
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
             flexWrap: 'wrap',
             alignItems: 'center',
-            gap: 8,
+            gap: isCompact ? 8 : 10,
             backgroundColor: 'rgba(14, 14, 18, 0.96)',
             border: '1px solid rgba(255, 255, 255, 0.2)',
-            borderRadius: 16,
-            padding: '10px 12px',
+            borderRadius: dockRadius,
+            padding: dockPadding,
             boxShadow:
               '0 20px 56px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 45, 85, 0.22)',
             backdropFilter: 'blur(18px)',
             pointerEvents: 'auto',
             fontFamily: 'system-ui, -apple-system, sans-serif',
-            width: 'min(620px, calc(100vw - 24px))',
+            width: isCompact
+              ? 'calc(100vw - 32px)'
+              : 'min(660px, calc(100vw - 32px))',
             boxSizing: 'border-box',
           }}
         >
-          <input
+          <textarea
             ref={noteInputRef}
-            type="text"
+            rows={1}
             value={note}
-            onChange={(e) => setNote(e.target.value)}
+            onChange={(e) => {
+              setNote(e.target.value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -656,24 +858,32 @@ export function WebFeedbackOverlay({
                 clearAll();
               }
             }}
-            placeholder="What should change?"
+            placeholder="What should change? (Shift+Enter for new line)"
             disabled={saving}
             style={{
-              flex: '1 1 240px',
+              flex: isCompact ? '1 1 100%' : '1 1 260px',
               minWidth: 0,
               backgroundColor: 'rgba(255, 255, 255, 0.09)',
               color: '#FFFFFF',
               border: '1px solid rgba(255, 255, 255, 0.18)',
-              borderRadius: 10,
-              padding: '9px 13px',
-              fontSize: 14,
+              borderRadius: innerRadius,
+              padding: isCompact ? '10px 14px' : '10px 14px',
+              fontSize: isCompact ? 14 : 15,
+              lineHeight: 1.4,
+              fontFamily: 'inherit',
+              resize: 'none',
+              overflowY: 'auto',
+              maxHeight: 120,
               outline: 'none',
+              boxSizing: 'border-box',
             }}
           />
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
+              justifyContent: isCompact ? 'flex-end' : 'flex-start',
+              width: isCompact ? '100%' : 'auto',
               gap: 6,
               marginLeft: 'auto',
               flexShrink: 0,
@@ -687,9 +897,9 @@ export function WebFeedbackOverlay({
                 backgroundColor: 'rgba(255, 255, 255, 0.1)',
                 color: '#F4F4F5',
                 border: 'none',
-                borderRadius: 10,
-                padding: '9px 13px',
-                fontSize: 13,
+                borderRadius: innerRadius,
+                padding: isCompact ? '8px 14px' : '10px 15px',
+                fontSize: isCompact ? 13 : 14,
                 fontWeight: 600,
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
@@ -705,9 +915,9 @@ export function WebFeedbackOverlay({
                 backgroundColor: 'rgba(255, 255, 255, 0.1)',
                 color: '#F4F4F5',
                 border: 'none',
-                borderRadius: 10,
-                padding: '9px 13px',
-                fontSize: 13,
+                borderRadius: innerRadius,
+                padding: isCompact ? '8px 14px' : '10px 15px',
+                fontSize: isCompact ? 13 : 14,
                 fontWeight: 600,
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
@@ -723,9 +933,9 @@ export function WebFeedbackOverlay({
                 backgroundColor: '#FF2D55',
                 color: '#FFFFFF',
                 border: 'none',
-                borderRadius: 10,
-                padding: '9px 16px',
-                fontSize: 13,
+                borderRadius: innerRadius,
+                padding: isCompact ? '8px 16px' : '10px 18px',
+                fontSize: isCompact ? 13 : 14,
                 fontWeight: 700,
                 cursor: saving ? 'wait' : 'pointer',
                 opacity: saving ? 0.7 : 1,
@@ -736,32 +946,70 @@ export function WebFeedbackOverlay({
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Confirmation / error toast */}
       {toast && (
         <div
           style={{
             position: 'fixed',
-            bottom: hasStrokes && !dockAtTop ? 98 : 28,
+            bottom:
+              hasStrokes && !dockAtTop
+                ? bottomOffset + (isCompact ? 124 : 104)
+                : bottomOffset + 26,
             left: '50%',
             transform: 'translateX(-50%)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexWrap: 'wrap',
+            gap: 10,
             backgroundColor:
               toast.kind === 'ok'
                 ? 'rgba(16, 185, 129, 0.95)'
                 : 'rgba(220, 38, 38, 0.95)',
             color: '#FFFFFF',
             borderRadius: 999,
-            padding: '9px 18px',
-            fontSize: 13.5,
+            padding: isCompact ? '8px 14px' : '10px 20px',
+            fontSize: isCompact ? 13 : 14,
             fontWeight: 600,
             fontFamily: 'system-ui, -apple-system, sans-serif',
             boxShadow: '0 10px 30px rgba(0, 0, 0, 0.45)',
-            pointerEvents: 'none',
-            whiteSpace: 'nowrap',
+            pointerEvents: toast.copyPrompt ? 'auto' : 'none',
+            maxWidth: 'calc(100vw - 24px)',
+            textAlign: 'center',
           }}
         >
-          {toast.text}
+          <span>{toast.text}</span>
+          {toast.copyPrompt && (
+            <button
+              type="button"
+              onClick={() => {
+                const prompt = toast.copyPrompt;
+                if (!prompt) return;
+                void copyTextToClipboard(prompt).then((ok) => {
+                  showToast(
+                    ok ? 'ok' : 'err',
+                    ok ? 'Copied prompt to clipboard' : 'Clipboard access blocked by browser'
+                  );
+                });
+              }}
+              style={{
+                backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                color: '#FFFFFF',
+                border: '1px solid rgba(255, 255, 255, 0.35)',
+                borderRadius: 999,
+                padding: '4px 10px',
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              Copy prompt
+            </button>
+          )}
         </div>
       )}
     </div>

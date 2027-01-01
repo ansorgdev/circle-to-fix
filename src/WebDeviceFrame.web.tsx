@@ -1,11 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DeviceFrameContext } from './frameContext';
 import {
+  DEVICE_FRAME_CLEAR_MESSAGE_TYPE,
+  DEVICE_FRAME_RADIUS_MESSAGE_TYPE,
   DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE,
   WebDeviceFrameProps,
   isDevEnvironment,
 } from './types';
 
-type PresetId = 'full' | 'iphone16' | 'iphoneSE' | 'android' | 'ipad';
+type PresetId = 'full' | 'phone' | 'tablet';
+type StagePhase =
+  | 'hidden'
+  | 'loading-enter'
+  | 'ready-enter'
+  | 'framed'
+  | 'exiting';
 
 interface DevicePreset {
   id: PresetId;
@@ -17,17 +26,50 @@ interface DevicePreset {
 
 const PRESETS: DevicePreset[] = [
   { id: 'full', label: 'Full', width: 0, height: 0, radius: 0 },
-  { id: 'iphone16', label: 'iPhone', width: 393, height: 852, radius: 44 },
-  { id: 'iphoneSE', label: 'Compact', width: 375, height: 667, radius: 32 },
-  { id: 'android', label: 'Android', width: 412, height: 915, radius: 36 },
-  { id: 'ipad', label: 'Tablet', width: 820, height: 1180, radius: 28 },
+  { id: 'phone', label: 'Phone', width: 393, height: 852, radius: 44 },
+  { id: 'tablet', label: 'Tablet', width: 820, height: 1180, radius: 28 },
 ];
 
 const DEFAULT_STORAGE_KEY = '@circle_to_fix_device_frame_v1';
+const MORPH_DURATION_MS = 360;
+const ENTER_LOAD_FALLBACK_MS = 220;
+
+function buildDeviceIframeUrl(href?: string): string {
+  if (typeof window === 'undefined') return '';
+  const u = new URL(href ?? window.location.href);
+  u.searchParams.set('__deviceFrame', '1');
+  return u.toString();
+}
+
+function stripDeviceFrameParam(href: string): string {
+  const u = new URL(href);
+  u.searchParams.delete('__deviceFrame');
+  return `${u.pathname}${u.search}${u.hash}`;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 
 interface StoredFrameState {
   presetId: PresetId;
   landscape: boolean;
+}
+
+function normalizePresetId(value: unknown): PresetId {
+  if (value === 'full' || value === 'phone' || value === 'tablet') {
+    return value;
+  }
+  if (value === 'iphone16' || value === 'iphoneSE' || value === 'android') {
+    return 'phone';
+  }
+  if (value === 'ipad') {
+    return 'tablet';
+  }
+  return 'full';
 }
 
 function readStoredState(storageKey: string): StoredFrameState {
@@ -37,10 +79,9 @@ function readStoredState(storageKey: string): StoredFrameState {
   try {
     const raw = window.localStorage.getItem(storageKey);
     if (!raw) return { presetId: 'full', landscape: false };
-    const parsed = JSON.parse(raw) as Partial<StoredFrameState>;
-    const validPreset = PRESETS.some((p) => p.id === parsed.presetId);
+    const parsed = JSON.parse(raw) as { presetId?: unknown; landscape?: unknown };
     return {
-      presetId: validPreset ? (parsed.presetId as PresetId) : 'full',
+      presetId: normalizePresetId(parsed.presetId),
       landscape: Boolean(parsed.landscape),
     };
   } catch {
@@ -58,6 +99,55 @@ function isInsideDeviceIframe(): boolean {
   return new URLSearchParams(window.location.search).has('__deviceFrame');
 }
 
+function DeviceOrientationIcon({
+  device,
+  landscape,
+  reducedMotion,
+}: {
+  device: Exclude<PresetId, 'full'>;
+  landscape: boolean;
+  reducedMotion: boolean;
+}) {
+  const isTablet = device === 'tablet';
+  return (
+    <svg
+      width={15}
+      height={15}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      style={{
+        display: 'block',
+        flexShrink: 0,
+        transform: landscape ? 'rotate(-90deg)' : 'rotate(0deg)',
+        transformOrigin: 'center',
+        transition: reducedMotion
+          ? 'none'
+          : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+      }}
+    >
+      <rect
+        x={isTablet ? 2.75 : 4.25}
+        y={1.75}
+        width={isTablet ? 10.5 : 7.5}
+        height={12.5}
+        rx={1.75}
+        stroke="currentColor"
+        strokeWidth={1.4}
+      />
+      <line
+        x1={isTablet ? 6.25 : 6.75}
+        y1={12.25}
+        x2={isTablet ? 9.75 : 9.25}
+        y2={12.25}
+        stroke="currentColor"
+        strokeWidth={1.2}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export function WebDeviceFrame({
   children,
   enabled = isDevEnvironment(),
@@ -67,26 +157,147 @@ export function WebDeviceFrame({
   const [frameState, setFrameState] = useState<StoredFrameState>(() =>
     readStoredState(storageKey)
   );
+  const [lastFramedPresetId, setLastFramedPresetId] = useState<
+    Exclude<PresetId, 'full'>
+  >(() => (frameState.presetId === 'full' ? 'phone' : frameState.presetId));
+  const [stagePhase, setStagePhase] = useState<StagePhase>(() =>
+    frameState.presetId === 'full' ? 'hidden' : 'framed'
+  );
+  const stagePhaseRef = useRef<StagePhase>(stagePhase);
+  const updateStagePhase = (next: StagePhase) => {
+    stagePhaseRef.current = next;
+    setStagePhase(next);
+  };
+  const [showChildren, setShowChildren] = useState<boolean>(
+    () => frameState.presetId === 'full'
+  );
   const [winSize, setWinSize] = useState(() =>
     typeof window === 'undefined'
       ? { w: 1280, h: 800 }
       : { w: window.innerWidth, h: window.innerHeight }
   );
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [iframeUrl, setIframeUrl] = useState(() =>
+    frameState.presetId === 'full' ? '' : buildDeviceIframeUrl()
+  );
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeNavCleanupRef = useRef<(() => void) | null>(null);
+  const iframeNavigatedRef = useRef(false);
+  const raf1Ref = useRef<number | null>(null);
+  const raf2Ref = useRef<number | null>(null);
+  const timeoutRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (frameState.presetId === 'full') {
-      setIframeLoaded(false);
+  const clearTransitionTimers = () => {
+    if (typeof window === 'undefined') return;
+    if (raf1Ref.current !== null) {
+      window.cancelAnimationFrame(raf1Ref.current);
+      raf1Ref.current = null;
     }
-  }, [frameState.presetId]);
+    if (raf2Ref.current !== null) {
+      window.cancelAnimationFrame(raf2Ref.current);
+      raf2Ref.current = null;
+    }
+    if (timeoutRef.current !== null) {
+      window.clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  };
 
-  const iframeUrl = useMemo(() => {
-    if (typeof window === 'undefined') return '';
-    const u = new URL(window.location.href);
-    u.searchParams.set('__deviceFrame', '1');
-    return u.toString();
+  const syncOuterUrlFromIframe = useCallback((): boolean => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const iframeWin = iframeRef.current?.contentWindow;
+      const iframeHref = iframeWin?.location.href;
+      if (
+        !iframeWin ||
+        !iframeHref ||
+        iframeHref === 'about:blank' ||
+        iframeWin.location.origin !== window.location.origin
+      ) {
+        return false;
+      }
+      const nextRel = stripDeviceFrameParam(iframeHref);
+      const currRel = stripDeviceFrameParam(window.location.href);
+      if (nextRel !== currRel) {
+        window.history.replaceState(window.history.state, '', nextRel);
+        iframeNavigatedRef.current = true;
+        return true;
+      }
+    } catch {
+      // ignore cross-origin iframe access errors
+    }
+    return false;
   }, []);
+
+  const detachIframeNavListeners = useCallback(() => {
+    iframeNavCleanupRef.current?.();
+    iframeNavCleanupRef.current = null;
+  }, []);
+
+  const attachIframeNavListeners = useCallback(() => {
+    detachIframeNavListeners();
+    try {
+      const iframeWin = iframeRef.current?.contentWindow;
+      if (!iframeWin || iframeWin.location.origin !== window.location.origin) {
+        return;
+      }
+      const onNav = () => {
+        syncOuterUrlFromIframe();
+      };
+      iframeWin.addEventListener('popstate', onNav);
+      iframeWin.addEventListener('hashchange', onNav);
+
+      const origPushState = iframeWin.history.pushState.bind(iframeWin.history);
+      const origReplaceState = iframeWin.history.replaceState.bind(
+        iframeWin.history
+      );
+      iframeWin.history.pushState = function patchedPushState(
+        ...args: Parameters<History['pushState']>
+      ) {
+        origPushState(...args);
+        onNav();
+      };
+      iframeWin.history.replaceState = function patchedReplaceState(
+        ...args: Parameters<History['replaceState']>
+      ) {
+        origReplaceState(...args);
+        onNav();
+      };
+
+      iframeNavCleanupRef.current = () => {
+        try {
+          iframeWin.removeEventListener('popstate', onNav);
+          iframeWin.removeEventListener('hashchange', onNav);
+          iframeWin.history.pushState = origPushState;
+          iframeWin.history.replaceState = origReplaceState;
+        } catch {
+          // iframe may already be unloaded
+        }
+      };
+    } catch {
+      // ignore cross-origin restrictions
+    }
+  }, [detachIframeNavListeners, syncOuterUrlFromIframe]);
+
+  const postFrameRadius = useCallback((radius: number) => {
+    if (typeof window === 'undefined') return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: DEVICE_FRAME_RADIUS_MESSAGE_TYPE, radius },
+        window.location.origin
+      );
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }, []);
+
+  useEffect(
+    () => () => {
+      clearTransitionTimers();
+      detachIframeNavListeners();
+    },
+    [detachIframeNavListeners]
+  );
 
   useEffect(() => {
     if (!enabled || insideIframe || typeof window === 'undefined') return;
@@ -105,6 +316,46 @@ export function WebDeviceFrame({
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, [enabled, insideIframe]);
+
+  // Keep outer URL & iframe URL synchronized in both directions while framed
+  useEffect(() => {
+    if (
+      !enabled ||
+      insideIframe ||
+      frameState.presetId === 'full' ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+
+    // Fallback poll in case a router cached history.pushState before onLoad ran
+    const pollId = window.setInterval(() => {
+      syncOuterUrlFromIframe();
+    }, 300);
+
+    // Outer browser back/forward/hash changes -> sync into iframe
+    const onOuterNav = () => {
+      try {
+        const iframeWin = iframeRef.current?.contentWindow;
+        if (!iframeWin) return;
+        const outerRel = stripDeviceFrameParam(window.location.href);
+        const iframeRel = stripDeviceFrameParam(iframeWin.location.href);
+        if (outerRel !== iframeRel) {
+          iframeWin.location.replace(buildDeviceIframeUrl(window.location.href));
+        }
+      } catch {
+        setIframeUrl(buildDeviceIframeUrl(window.location.href));
+      }
+    };
+
+    window.addEventListener('popstate', onOuterNav);
+    window.addEventListener('hashchange', onOuterNav);
+    return () => {
+      window.clearInterval(pollId);
+      window.removeEventListener('popstate', onOuterNav);
+      window.removeEventListener('hashchange', onOuterNav);
+    };
+  }, [enabled, frameState.presetId, insideIframe, syncOuterUrlFromIframe]);
 
   // Forward Shift / Alt key state to the framed app so circling works even if focus is on the outer shell
   useEffect(() => {
@@ -137,242 +388,447 @@ export function WebDeviceFrame({
     };
   }, [enabled, frameState.presetId, insideIframe]);
 
+  const clearOverlayAnnotations = () => {
+    if (typeof window === 'undefined') return;
+    const msg = { type: DEVICE_FRAME_CLEAR_MESSAGE_TYPE };
+    iframeRef.current?.contentWindow?.postMessage(msg, window.location.origin);
+    window.postMessage(msg, window.location.origin);
+  };
+
+  const triggerEnterMorph = () => {
+    if (stagePhaseRef.current !== 'loading-enter') return;
+    clearTransitionTimers();
+    if (prefersReducedMotion()) {
+      updateStagePhase('framed');
+      setShowChildren(false);
+      return;
+    }
+    updateStagePhase('ready-enter');
+    raf1Ref.current = window.requestAnimationFrame(() => {
+      raf1Ref.current = null;
+      raf2Ref.current = window.requestAnimationFrame(() => {
+        raf2Ref.current = null;
+        updateStagePhase('framed');
+        timeoutRef.current = window.setTimeout(() => {
+          timeoutRef.current = null;
+          setShowChildren(false);
+        }, MORPH_DURATION_MS + 40);
+      });
+    });
+  };
+
+  const selectPreset = (nextPresetId: PresetId) => {
+    if (nextPresetId === frameState.presetId) return;
+    clearOverlayAnnotations();
+    clearTransitionTimers();
+    const reduced = prefersReducedMotion();
+
+    if (nextPresetId === 'full') {
+      syncOuterUrlFromIframe();
+      const shouldNotifyRouter = iframeNavigatedRef.current;
+      iframeNavigatedRef.current = false;
+      detachIframeNavListeners();
+      setFrameState((prev) => ({ ...prev, presetId: 'full' }));
+      if (reduced || stagePhaseRef.current === 'loading-enter') {
+        setShowChildren(true);
+        updateStagePhase('hidden');
+        setIframeLoaded(false);
+        if (shouldNotifyRouter && typeof window !== 'undefined') {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+      } else {
+        // Morph the live iframe smoothly from device size out to exact 100vw × 100vh first;
+        // only mount full-screen children once the morph finishes for a zero-hitch handoff.
+        updateStagePhase('exiting');
+        timeoutRef.current = window.setTimeout(() => {
+          timeoutRef.current = null;
+          setShowChildren(true);
+          if (shouldNotifyRouter && typeof window !== 'undefined') {
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }
+          raf1Ref.current = window.requestAnimationFrame(() => {
+            raf1Ref.current = null;
+            raf2Ref.current = window.requestAnimationFrame(() => {
+              raf2Ref.current = null;
+              updateStagePhase('hidden');
+              setIframeLoaded(false);
+            });
+          });
+        }, MORPH_DURATION_MS);
+      }
+      return;
+    }
+
+    setLastFramedPresetId(nextPresetId);
+    const comingFromFull = frameState.presetId === 'full';
+    setFrameState((prev) => ({ ...prev, presetId: nextPresetId }));
+
+    if (comingFromFull) {
+      if (stagePhaseRef.current === 'hidden') {
+        iframeNavigatedRef.current = false;
+        const nextUrl = buildDeviceIframeUrl();
+        setIframeLoaded(false);
+        setIframeUrl(nextUrl);
+        if (reduced) {
+          updateStagePhase('framed');
+          setShowChildren(false);
+        } else {
+          // Mount iframe hidden at exact full-viewport geometry until loaded, then morph down to device frame
+          updateStagePhase('loading-enter');
+          timeoutRef.current = window.setTimeout(() => {
+            timeoutRef.current = null;
+            triggerEnterMorph();
+          }, ENTER_LOAD_FALLBACK_MS);
+        }
+      } else {
+        // Re-entered framed mode mid-exit: smoothly morph back into the device frame without reloading
+        attachIframeNavListeners();
+        updateStagePhase('framed');
+        if (showChildren) {
+          timeoutRef.current = window.setTimeout(() => {
+            timeoutRef.current = null;
+            setShowChildren(false);
+          }, MORPH_DURATION_MS + 40);
+        }
+      }
+    } else if (stagePhaseRef.current === 'exiting') {
+      attachIframeNavListeners();
+      updateStagePhase('framed');
+      if (showChildren) {
+        timeoutRef.current = window.setTimeout(() => {
+          timeoutRef.current = null;
+          setShowChildren(false);
+        }, MORPH_DURATION_MS + 40);
+      }
+    }
+  };
+
+  const isFramed = frameState.presetId !== 'full';
+  const activeFramedId: Exclude<PresetId, 'full'> =
+    frameState.presetId !== 'full' ? frameState.presetId : lastFramedPresetId;
+  const framedPreset =
+    PRESETS.find((p) => p.id === activeFramedId) ?? PRESETS[1];
+  const isFullGeometry =
+    stagePhase === 'loading-enter' ||
+    stagePhase === 'ready-enter' ||
+    stagePhase === 'exiting';
+
+  useEffect(() => {
+    if (!enabled || insideIframe || !iframeLoaded) return;
+    postFrameRadius(isFullGeometry ? 0 : framedPreset.radius);
+  }, [
+    enabled,
+    framedPreset.radius,
+    iframeLoaded,
+    insideIframe,
+    isFullGeometry,
+    postFrameRadius,
+  ]);
+
+  const deviceFrameContextValue = useMemo(
+    () => ({ bottomOffset: frameState.presetId === 'full' ? 76 : 0 }),
+    [frameState.presetId]
+  );
+
   if (!enabled || typeof window === 'undefined' || insideIframe) {
     return <>{children}</>;
   }
 
-  const preset = PRESETS.find((p) => p.id === frameState.presetId) ?? PRESETS[0];
+  const frameW = frameState.landscape
+    ? framedPreset.height
+    : framedPreset.width;
+  const frameH = frameState.landscape
+    ? framedPreset.width
+    : framedPreset.height;
+  const bezelPad = 14;
+  const barBottom = winSize.h < 680 ? 12 : 18;
+  const bottomBarSpace = winSize.h < 680 ? 78 : 92;
+  const topSpace = winSize.h < 680 ? 18 : 28;
+  const outerW = frameW + bezelPad * 2;
+  const outerH = frameH + bezelPad * 2;
+  const availW = Math.max(240, winSize.w - 48);
+  const availH = Math.max(240, winSize.h - bottomBarSpace - topSpace);
+  // Allow modest scale-up (up to 1.25x) on large monitors so phones stay legible
+  const scale = Math.min(1.25, availW / outerW, availH / outerH);
+  const smooth = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  const reducedMotion = prefersReducedMotion();
 
-  // Full desktop mode: render app normally + bottom-center switcher pill
-  if (preset.id === 'full') {
-    return (
-      <>
-        {children}
+  // Unified morph geometry: Full screen <-> Phone <-> Tablet
+  const morphW = isFullGeometry ? winSize.w : frameW;
+  const morphH = isFullGeometry ? winSize.h : frameH;
+  const morphPad = isFullGeometry ? 0 : bezelPad;
+  const morphOuterW = morphW + morphPad * 2;
+  const morphOuterH = morphH + morphPad * 2;
+  const morphInnerRadius = isFullGeometry ? 0 : framedPreset.radius;
+  const morphOuterRadius = isFullGeometry ? 0 : framedPreset.radius + bezelPad;
+  const morphScale = isFullGeometry ? 1 : scale;
+  const morphOffsetY = isFullGeometry
+    ? 0
+    : Math.round((topSpace - bottomBarSpace) / 2);
+  const animateMorph =
+    !reducedMotion &&
+    stagePhase !== 'loading-enter' &&
+    stagePhase !== 'ready-enter';
+  const isStageTransitioning =
+    stagePhase === 'loading-enter' ||
+    stagePhase === 'ready-enter' ||
+    stagePhase === 'exiting';
+  const morphDuration = `${MORPH_DURATION_MS}ms`;
+
+  // Responsive bottom selector sizing
+  const isTinyBar = winSize.w < 500;
+  const isCompactBar = winSize.w < 780;
+  const useAnchoredAccessory = winSize.w >= 860;
+  const showRotateText = winSize.w >= 580;
+  const showDimensions = winSize.w >= 520;
+  const pillPad = isTinyBar ? 4 : 5;
+  const btnFontSize = isTinyBar
+    ? 12
+    : isCompactBar
+      ? 13
+      : winSize.w >= 1600
+        ? 14
+        : 13.5;
+  const btnPadY = isTinyBar ? 6 : isCompactBar ? 6 : 7;
+  const btnPadX = isTinyBar
+    ? 11
+    : isCompactBar
+      ? 12
+      : winSize.w >= 1600
+        ? 16
+        : 14;
+
+  const pillSurfaceStyle: React.CSSProperties = {
+    display: 'flex',
+    alignItems: 'center',
+    gap: isTinyBar ? 2 : 4,
+    padding: pillPad,
+    borderRadius: 999,
+    backgroundColor: 'rgba(14, 14, 18, 0.92)',
+    border: '1px solid rgba(255, 255, 255, 0.16)',
+    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.5)',
+    backdropFilter: 'blur(12px)',
+  };
+
+  return (
+    <DeviceFrameContext.Provider value={deviceFrameContextValue}>
+      {showChildren ? children : null}
+
+      {stagePhase !== 'hidden' ? (
         <div
           data-feedback-ignore="true"
           style={{
             position: 'fixed',
-            bottom: 20,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 99990,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: 5,
-            borderRadius: 999,
-            backgroundColor: 'rgba(14, 14, 18, 0.92)',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
-            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.52)',
-            backdropFilter: 'blur(14px)',
-            fontFamily: 'system-ui, -apple-system, sans-serif',
-          }}
-        >
-          {PRESETS.map((p) => {
-            const active = p.id === frameState.presetId;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setFrameState((prev) => ({ ...prev, presetId: p.id }))}
-                style={{
-                  backgroundColor: active ? '#FFFFFF' : 'transparent',
-                  color: active ? '#09090B' : '#A1A1AA',
-                  border: 'none',
-                  borderRadius: 999,
-                  padding: '6px 13px',
-                  fontSize: 13,
-                  fontWeight: active ? 700 : 500,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  transition: 'background-color 160ms ease, color 160ms ease',
-                }}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
-      </>
-    );
-  }
-
-  const frameW = frameState.landscape ? preset.height : preset.width;
-  const frameH = frameState.landscape ? preset.width : preset.height;
-  const bezelPad = 12;
-  const bottomBarSpace = 84;
-  const availW = Math.max(240, winSize.w - 48);
-  const availH = Math.max(240, winSize.h - bottomBarSpace - 36);
-  // Allow modest scale-up (up to 1.25x) on large monitors so phones stay legible
-  const scale = Math.min(
-    1.25,
-    availW / (frameW + bezelPad * 2),
-    availH / (frameH + bezelPad * 2)
-  );
-  const smooth = 'cubic-bezier(0.22, 1, 0.36, 1)';
-
-  return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        backgroundColor: '#070709',
-        backgroundImage:
-          'radial-gradient(900px 420px at 50% -60px, rgba(255, 45, 85, 0.10), transparent 70%), radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px)',
-        backgroundSize: 'auto, 24px 24px',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        paddingBottom: bottomBarSpace - 16,
-        overflow: 'hidden',
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-      }}
-    >
-      {/* Centered Device Bezel */}
-      <div
-        style={{
-          flex: 1,
-          width: '100%',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-        }}
-      >
-        <div
-          style={{
-            width: frameW + bezelPad * 2,
-            height: frameH + bezelPad * 2,
-            padding: bezelPad,
-            borderRadius: preset.radius + bezelPad,
-            backgroundColor: '#18181B',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
-            boxShadow:
-              '0 28px 80px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
-            transform: `scale(${iframeLoaded ? scale : scale * 0.96})`,
-            opacity: iframeLoaded ? 1 : 0.72,
-            transformOrigin: 'center center',
+            inset: 0,
+            zIndex: 100000,
+            backgroundColor: '#070709',
+            backgroundImage:
+              'radial-gradient(900px 420px at 50% -60px, rgba(255, 45, 85, 0.10), transparent 70%), radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px)',
+            backgroundSize: 'auto, 24px 24px',
             boxSizing: 'border-box',
-            transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, transform 240ms ${smooth}, opacity 200ms ease`,
+            overflow: 'hidden',
+            fontFamily: 'system-ui, -apple-system, sans-serif',
+            opacity: stagePhase === 'loading-enter' ? 0 : 1,
+            pointerEvents:
+              stagePhase === 'loading-enter' || stagePhase === 'exiting'
+                ? 'none'
+                : 'auto',
           }}
         >
-          <iframe
-            ref={iframeRef}
-            src={iframeUrl}
-            onLoad={() => setIframeLoaded(true)}
-            title={`Device preview (${preset.label})`}
+          {/* Morphing Device Bezel — seamlessly transitions between 100vw×100vh and Phone/Tablet */}
+          <div
             style={{
-              width: frameW,
-              height: frameH,
-              border: 'none',
-              borderRadius: preset.radius,
-              backgroundColor: '#070709',
-              display: 'block',
-              opacity: iframeLoaded ? 1 : 0,
-              transition: `width 240ms ${smooth}, height 240ms ${smooth}, border-radius 240ms ease, opacity 180ms ease`,
+              position: 'absolute',
+              top: '50%',
+              left: '50%',
+              width: morphOuterW,
+              height: morphOuterH,
+              padding: morphPad,
+              borderRadius: morphOuterRadius,
+              backgroundColor: isFullGeometry ? '#070709' : '#18181B',
+              boxShadow: isFullGeometry
+                ? '0 0 0 0 rgba(0, 0, 0, 0), 0 0 0 0 rgba(255, 255, 255, 0), inset 0 0 0 0 rgba(255, 255, 255, 0)'
+                : '0 28px 80px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
+              transform: `translate3d(-50%, calc(-50% + ${morphOffsetY}px), 0) scale(${morphScale})`,
+              transformOrigin: 'center center',
+              boxSizing: 'border-box',
+              willChange: animateMorph ? 'transform, width, height' : 'auto',
+              transition: animateMorph
+                ? `width ${morphDuration} ${smooth}, height ${morphDuration} ${smooth}, padding ${morphDuration} ${smooth}, border-radius ${morphDuration} ${smooth}, transform ${morphDuration} ${smooth}, background-color ${morphDuration} ease, box-shadow ${morphDuration} ease`
+                : 'none',
             }}
-          />
+          >
+            {iframeUrl ? (
+              <iframe
+                ref={iframeRef}
+                src={iframeUrl}
+                onLoad={() => {
+                  syncOuterUrlFromIframe();
+                  attachIframeNavListeners();
+                  postFrameRadius(isFullGeometry ? 0 : framedPreset.radius);
+                  setIframeLoaded(true);
+                  triggerEnterMorph();
+                }}
+                title={`Device preview (${framedPreset.label})`}
+                style={{
+                  width: morphW,
+                  height: morphH,
+                  border: 'none',
+                  borderRadius: morphInnerRadius,
+                  backgroundColor: '#070709',
+                  display: 'block',
+                  opacity:
+                    iframeLoaded || stagePhase !== 'framed' ? 1 : 0,
+                  transition: animateMorph
+                    ? `width ${morphDuration} ${smooth}, height ${morphDuration} ${smooth}, border-radius ${morphDuration} ${smooth}, opacity 180ms ease`
+                    : 'none',
+                }}
+              />
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      {/* Bottom Viewport Switcher — anchored in the exact same position as Full mode */}
+      {/* Unified Bottom Viewport Switcher — scales across viewport sizes without layout-thrashing */}
       <div
+        data-feedback-ignore="true"
         style={{
           position: 'fixed',
-          bottom: 20,
+          bottom: barBottom,
           left: '50%',
-          transform: 'translateX(-50%)',
-          zIndex: 99990,
+          transform: 'translate3d(-50%, 0, 0)',
+          zIndex: stagePhase === 'hidden' ? 99990 : 100001,
           display: 'flex',
           alignItems: 'center',
           gap: 8,
           maxWidth: 'calc(100vw - 24px)',
+          fontFamily: 'system-ui, -apple-system, sans-serif',
         }}
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: 5,
-            borderRadius: 999,
-            backgroundColor: 'rgba(14, 14, 18, 0.92)',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
-            boxShadow: '0 14px 36px rgba(0, 0, 0, 0.52)',
-            backdropFilter: 'blur(14px)',
-          }}
-        >
+        <div style={pillSurfaceStyle}>
           {PRESETS.map((p) => {
             const active = p.id === frameState.presetId;
             return (
               <button
                 key={p.id}
                 type="button"
-                onClick={() => setFrameState((prev) => ({ ...prev, presetId: p.id }))}
+                onClick={() => selectPreset(p.id)}
                 style={{
                   backgroundColor: active ? '#FFFFFF' : 'transparent',
                   color: active ? '#09090B' : '#A1A1AA',
                   border: 'none',
                   borderRadius: 999,
-                  padding: '6px 13px',
-                  fontSize: 13,
+                  padding: `${btnPadY}px ${btnPadX}px`,
+                  fontSize: btnFontSize,
+                  lineHeight: 1.35,
                   fontWeight: active ? 700 : 500,
                   cursor: 'pointer',
                   whiteSpace: 'nowrap',
-                  transition: 'background-color 160ms ease, color 160ms ease',
+                  transition: reducedMotion
+                    ? 'none'
+                    : 'background-color 160ms ease, color 160ms ease',
                 }}
               >
                 {p.label}
               </button>
             );
           })}
-
-          <div
-            style={{
-              width: 1,
-              height: 18,
-              backgroundColor: 'rgba(255, 255, 255, 0.14)',
-              margin: '0 4px',
-            }}
-          />
-
-          <button
-            type="button"
-            onClick={() =>
-              setFrameState((prev) => ({ ...prev, landscape: !prev.landscape }))
-            }
-            title={
-              frameState.landscape ? 'Switch to portrait' : 'Switch to landscape'
-            }
-            style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
-              color: '#F4F4F5',
-              border: 'none',
-              borderRadius: 999,
-              padding: '6px 12px',
-              fontSize: 13,
-              fontWeight: 600,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {frameState.landscape ? 'Portrait ↻' : 'Landscape ↻'}
-          </button>
-
-          <span
-            style={{
-              color: '#8E8E9A',
-              fontSize: 12,
-              fontVariantNumeric: 'tabular-nums',
-              padding: '0 10px 0 4px',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {frameW} × {frameH}
-            {Math.abs(scale - 1) > 0.01 ? ` · ${Math.round(scale * 100)}%` : ''}
-          </span>
         </div>
+
+        {/* Framed controls: anchored beside the centered pill on wide screens so preset buttons never shift */}
+        {useAnchoredAccessory || isFramed ? (
+          <div
+            aria-hidden={!isFramed}
+            style={{
+              ...pillSurfaceStyle,
+              ...(useAnchoredAccessory
+                ? {
+                    position: 'absolute',
+                    left: 'calc(100% + 8px)',
+                    top: '50%',
+                    transform: `translate3d(${isFramed ? '0px' : '-8px'}, -50%, 0) scale(${isFramed ? 1 : 0.96})`,
+                    opacity: isFramed ? 1 : 0,
+                    pointerEvents: isFramed ? 'auto' : 'none',
+                    willChange: isStageTransitioning
+                      ? 'transform, opacity'
+                      : 'auto',
+                    transition: reducedMotion
+                      ? 'none'
+                      : `transform 240ms ${smooth}, opacity 200ms ease`,
+                  }
+                : {
+                    flexShrink: 0,
+                  }),
+            }}
+          >
+            <button
+              type="button"
+              tabIndex={isFramed ? 0 : -1}
+              onClick={() => {
+                clearOverlayAnnotations();
+                setFrameState((prev) => ({
+                  ...prev,
+                  landscape: !prev.landscape,
+                }));
+              }}
+              title={
+                frameState.landscape
+                  ? 'Switch to portrait'
+                  : 'Switch to landscape'
+              }
+              aria-label={
+                frameState.landscape
+                  ? 'Switch to portrait'
+                  : 'Switch to landscape'
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                color: '#F4F4F5',
+                border: 'none',
+                borderRadius: 999,
+                padding: `${btnPadY}px ${showRotateText ? btnPadX - 1 : btnPadY + 2}px`,
+                fontSize: btnFontSize,
+                lineHeight: 1.35,
+                fontWeight: 600,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+              }}
+            >
+              <DeviceOrientationIcon
+                device={activeFramedId}
+                landscape={frameState.landscape}
+                reducedMotion={reducedMotion}
+              />
+              {showRotateText ? (
+                <span>{frameState.landscape ? 'Landscape' : 'Portrait'}</span>
+              ) : null}
+            </button>
+
+            {showDimensions ? (
+              <span
+                style={{
+                  color: '#8E8E9A',
+                  fontSize: Math.max(11.5, btnFontSize - 1),
+                  fontVariantNumeric: 'tabular-nums',
+                  padding: `0 ${isCompactBar ? 8 : 10}px 0 4px`,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
+                }}
+              >
+                {frameW} × {frameH}
+                {Math.abs(scale - 1) > 0.01
+                  ? ` · ${Math.round(scale * 100)}%`
+                  : ''}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </div>
-    </div>
+    </DeviceFrameContext.Provider>
   );
 }

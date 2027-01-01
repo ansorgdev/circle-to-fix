@@ -63,9 +63,10 @@
     "feedback": "node scripts/feedback-server.mjs",
     "feedback:server": "node scripts/feedback-server.mjs",
     "dev:feedback": "node scripts/dev-web-feedback.mjs",
-    "lint": "eslint src scripts",
+    "lint": "eslint src scripts test",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run lint && npm run typecheck && npm run build"
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "npm run lint && npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
     "modern-screenshot": "^4.7.0"

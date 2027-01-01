@@ -3,7 +3,7 @@ import {
   WebDeviceFrame,
   WebFeedbackOverlay,
   type FeedbackCapturePayload,
-} from '../src/index.web.ts';
+} from '../src/index.web';
 
 export function App() {
   const [clicks, setClicks] = useState(0);
@@ -16,37 +16,79 @@ export function App() {
     <WebDeviceFrame enabled>
       <div
         style={{
-          minHeight: '100vh',
+          minHeight: '180vh',
           boxSizing: 'border-box',
           backgroundColor: '#09090b',
           color: '#f4f4f5',
           fontFamily:
             'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
-          padding: '32px 20px 104px',
+          display: 'flex',
+          flexDirection: 'column',
+          padding:
+            '0 clamp(16px, 4vw, 32px) clamp(104px, 12vh, 132px)',
         }}
       >
+        <nav
+          data-testid="sticky-nav"
+          style={{
+            position: 'sticky',
+            top: 0,
+            zIndex: 10,
+            margin: '0 calc(clamp(16px, 4vw, 32px) * -1) 24px',
+            padding: '14px clamp(16px, 4vw, 32px)',
+            backgroundColor: 'rgba(9, 9, 11, 0.9)',
+            backdropFilter: 'blur(10px)',
+            borderBottom: '1px solid #27272a',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ fontWeight: 700, fontSize: 14 }}>circle-to-fix</span>
+          <span style={{ fontSize: 12.5, color: '#a1a1aa' }}>
+            Sticky header (scroll down &amp; circle to verify)
+          </span>
+        </nav>
+
         <main
           style={{
-            maxWidth: 560,
+            width: '100%',
+            maxWidth: 680,
             margin: '0 auto',
             display: 'flex',
             flexDirection: 'column',
-            gap: 20,
+            gap: 'clamp(16px, 2.4vw, 24px)',
           }}
         >
           <header
             style={{
               display: 'flex',
-              alignItems: 'center',
+              alignItems: 'flex-start',
               justifyContent: 'space-between',
+              flexWrap: 'wrap',
               gap: 12,
             }}
           >
             <div>
-              <h1 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>
+              <h1
+                style={{
+                  margin: 0,
+                  fontSize: 'clamp(22px, 2.4vw, 28px)',
+                  fontWeight: 650,
+                  letterSpacing: '-0.02em',
+                  lineHeight: 1.2,
+                }}
+              >
                 circle-to-fix playground
               </h1>
-              <p style={{ margin: '4px 0 0', fontSize: 13, color: '#a1a1aa' }}>
+              <p
+                style={{
+                  margin: '6px 0 0',
+                  fontSize: 'clamp(14px, 1.3vw, 15.5px)',
+                  lineHeight: 1.5,
+                  color: '#a1a1aa',
+                }}
+              >
                 Hold <kbd style={kbdStyle}>Shift</kbd> and drag to circle any
                 element below.
               </p>
@@ -54,9 +96,9 @@ export function App() {
             <span
               data-testid="status-badge"
               style={{
-                fontSize: 12,
+                fontSize: 12.5,
                 fontWeight: 600,
-                padding: '4px 10px',
+                padding: '5px 12px',
                 borderRadius: 999,
                 backgroundColor: 'rgba(16, 185, 129, 0.14)',
                 color: '#34d399',
@@ -74,11 +116,11 @@ export function App() {
             style={{
               backgroundColor: '#18181b',
               border: '1px solid #27272a',
-              borderRadius: 12,
-              padding: 18,
+              borderRadius: 16,
+              padding: 'clamp(18px, 2.6vw, 26px)',
               display: 'flex',
               flexDirection: 'column',
-              gap: 14,
+              gap: 18,
             }}
           >
             <div
@@ -89,13 +131,15 @@ export function App() {
                 gap: 8,
               }}
             >
-              <strong style={{ fontSize: 14 }}>Sample Card</strong>
+              <strong style={{ fontSize: 'clamp(16px, 1.5vw, 18px)' }}>
+                Sample Card
+              </strong>
               <span
                 data-testid="beta-badge"
                 style={{
-                  fontSize: 11,
+                  fontSize: 12,
                   fontWeight: 600,
-                  padding: '2px 8px',
+                  padding: '3px 10px',
                   borderRadius: 999,
                   backgroundColor: 'rgba(244, 63, 94, 0.16)',
                   color: '#fb7185',
@@ -110,8 +154,8 @@ export function App() {
               style={{
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 6,
-                fontSize: 12,
+                gap: 8,
+                fontSize: 13.5,
                 color: '#a1a1aa',
               }}
             >
@@ -127,15 +171,22 @@ export function App() {
                   backgroundColor: '#09090b',
                   color: '#f4f4f5',
                   border: '1px solid #3f3f46',
-                  borderRadius: 8,
-                  padding: '8px 10px',
-                  fontSize: 13,
+                  borderRadius: 10,
+                  padding: '11px 14px',
+                  fontSize: 15,
                   outline: 'none',
                 }}
               />
             </label>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 10,
+              }}
+            >
               <button
                 type="button"
                 data-testid="primary-button"
@@ -144,9 +195,9 @@ export function App() {
                   backgroundColor: '#f4f4f5',
                   color: '#09090b',
                   border: 'none',
-                  borderRadius: 8,
-                  padding: '8px 14px',
-                  fontSize: 13,
+                  borderRadius: 10,
+                  padding: '10px 18px',
+                  fontSize: 14.5,
                   fontWeight: 600,
                   cursor: 'pointer',
                 }}
@@ -164,9 +215,9 @@ export function App() {
                   backgroundColor: 'transparent',
                   color: '#d4d4d8',
                   border: '1px solid #3f3f46',
-                  borderRadius: 8,
-                  padding: '8px 12px',
-                  fontSize: 13,
+                  borderRadius: 10,
+                  padding: '10px 16px',
+                  fontSize: 14.5,
                   cursor: 'pointer',
                 }}
               >
@@ -180,9 +231,10 @@ export function App() {
             style={{
               backgroundColor: '#111113',
               border: '1px solid #27272a',
-              borderRadius: 12,
-              padding: 14,
-              fontSize: 12,
+              borderRadius: 14,
+              padding: 'clamp(16px, 2vw, 20px)',
+              fontSize: 13,
+              lineHeight: 1.55,
               fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
             }}
           >
@@ -190,6 +242,8 @@ export function App() {
               style={{
                 display: 'flex',
                 justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 6,
                 marginBottom: 8,
                 color: '#a1a1aa',
               }}
@@ -243,9 +297,9 @@ export function App() {
                     alt="Latest captured screenshot"
                     style={{
                       width: '100%',
-                      maxHeight: 220,
+                      maxHeight: 260,
                       objectFit: 'contain',
-                      borderRadius: 6,
+                      borderRadius: 8,
                       border: '1px solid #27272a',
                       backgroundColor: '#09090b',
                     }}
@@ -273,8 +327,8 @@ export function App() {
 const kbdStyle: React.CSSProperties = {
   backgroundColor: '#18181b',
   border: '1px solid #3f3f46',
-  borderRadius: 4,
-  padding: '1px 5px',
-  fontSize: 11,
+  borderRadius: 6,
+  padding: '2px 7px',
+  fontSize: 12.5,
   color: '#e4e4e7',
 };
