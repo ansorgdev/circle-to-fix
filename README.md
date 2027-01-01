@@ -150,6 +150,9 @@ The command receives these environment variables:
 | `onCapture` | `(payload: FeedbackCapturePayload) => void \| Promise<void>` | `undefined` | Optional custom handler called instead of POSTing to `endpoint`. |
 | `copyPromptOnSave` | `boolean` | `true` | Copy the agent prompt to the clipboard after saving to `endpoint` (shows a fallback **Copy prompt** button if the browser blocks automatic clipboard writes; ignored when `onCapture` is used or when forwarded to T3 Code). |
 | `enabled` | `boolean` | Dev mode only (`__DEV__` / `NODE_ENV !== 'production'`) | Override whether the overlay is active. |
+| `zIndex` | `number` | `99999` | Override the overlay container's CSS `z-index`. |
+| `bottomOffset` | `number` | `undefined` | Bottom offset in px for the floating note dock and toast (useful when host UI sits at the bottom edge). |
+| `compositeIframes` | `boolean` | `false` | Capture visible same-origin iframes in their own viewport and composite them (with rounded-corner clipping) into the outer screenshot underneath the red annotations. |
 
 ### `WebDeviceFrame`
 
@@ -159,6 +162,8 @@ The command receives these environment variables:
 | `enabled` | `boolean` | Dev mode only | Override whether the device frame shell is active. |
 | `storageKey` | `string` | `'@circle_to_fix_device_frame_v1'` | `localStorage` key for persisting preset & orientation. |
 | `switcherVisibility` | `'auto' \| 'always'` | `'auto'` | Controls visibility of the floating `Full / Phone / Tablet` switcher bar in `Full` mode. `'auto'` keeps it visible on short apps, near the top of long pages, and in framed presets, while tucking it away as you scroll down a long page (re-showing on scroll back to top, bottom-center pointer proximity, keyboard focus, or chip interaction). `'always'` keeps it pinned at all scroll positions. |
+| `allowOuterFeedback` | `boolean` | `false` | Dev-only opt-in: lets an outer `<WebFeedbackOverlay />` inspect and capture the device frame chrome outside the framed iframe (ignored outside development). |
+| `iframeShortcutKey` | `'Shift' \| 'Alt'` | `'Alt'` when `allowOuterFeedback` is on | Shortcut key forwarded into the framed iframe when `allowOuterFeedback` is enabled (the complementary modifier is forwarded to the outer window). |
 
 ---
 

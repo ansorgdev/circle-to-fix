@@ -27,7 +27,7 @@ export function App() {
     null
   );
 
-  const pagePadX = insideIframe ? 'clamp(24px, 5vw, 32px)' : '32px';
+  const pagePadX = insideIframe ? 'clamp(24px, 5vw, 32px)' : '2rem';
   const contentMaxWidth = insideIframe ? 880 : '78rem';
 
   return (
@@ -77,26 +77,26 @@ export function App() {
               margin: '0 auto',
               padding: insideIframe
                 ? `14px ${pagePadX}`
-                : '16px 32px',
+                : '1rem 2rem',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: 12,
+              gap: '0.75rem',
             }}
           >
             <div
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 8,
-                minHeight: 32,
+                gap: '0.5rem',
+                minHeight: '2rem',
               }}
             >
               <span
                 aria-hidden="true"
                 style={{
-                  width: 10,
-                  height: 10,
+                  width: '0.625rem',
+                  height: '0.625rem',
                   borderRadius: 999,
                   backgroundColor: '#ff2d55',
                   boxShadow: '0 0 14px #ff2d55cc',
@@ -122,12 +122,12 @@ export function App() {
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                height: 30,
+                height: '1.875rem',
                 boxSizing: 'border-box',
                 fontSize: '0.78125rem',
                 fontWeight: 600,
                 lineHeight: 1,
-                padding: '0 11px',
+                padding: '0 0.6875rem',
                 borderRadius: 999,
                 backgroundColor: 'rgba(16, 185, 129, 0.14)',
                 color: '#34d399',
