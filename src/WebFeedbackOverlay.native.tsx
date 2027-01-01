@@ -524,7 +524,9 @@ function NativeFeedbackOverlayInner({
     if (!rn) return null;
     return rn.PanResponder.create({
       onStartShouldSetPanResponder: () => true,
+      onStartShouldSetPanResponderCapture: () => true,
       onMoveShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponderCapture: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (evt: RNPanResponderGestureEvent) => {
         startStroke(extractTouchPoint(evt));
@@ -954,11 +956,17 @@ function NativeFeedbackOverlayInner({
       {canDraw &&
         (rnghMod && drawPanGesture ? (
           <rnghMod.GestureDetector gesture={drawPanGesture}>
-            <View collapsable={false} style={StyleSheet.absoluteFillObject} />
+            <View
+              collapsable={false}
+              pointerEvents="box-only"
+              style={StyleSheet.absoluteFillObject}
+            />
           </rnghMod.GestureDetector>
         ) : (
           panResponder && (
             <View
+              collapsable={false}
+              pointerEvents="box-only"
               style={StyleSheet.absoluteFillObject}
               {...panResponder.panHandlers}
             />

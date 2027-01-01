@@ -29,10 +29,20 @@ export interface RNGHGestureEventLike {
   translationY?: number;
 }
 
+export interface RNGHStateManagerLike {
+  activate?: () => void;
+  begin?: () => void;
+  fail?: () => void;
+  end?: () => void;
+}
+
 export interface RNGHBaseGestureLike<T = unknown> {
   enabled?: (enabled: boolean) => T;
   runOnJS?: (runOnJS: boolean) => T;
   shouldCancelWhenOutside?: (value: boolean) => T;
+  onTouchesDown?: (
+    cb: (event: RNGHGestureEventLike, stateManager?: RNGHStateManagerLike) => void
+  ) => T;
   onBegin?: (cb: (event: RNGHGestureEventLike) => void) => T;
   onStart?: (cb: (event: RNGHGestureEventLike) => void) => T;
   onUpdate?: (cb: (event: RNGHGestureEventLike) => void) => T;
@@ -512,6 +522,11 @@ export function buildNativeDrawPanGesture(
   }
   if (typeof pan.runOnJS === 'function') {
     pan = pan.runOnJS(NATIVE_DRAW_PAN_CONFIG.runOnJS);
+  }
+  if (typeof pan.onTouchesDown === 'function') {
+    pan = pan.onTouchesDown((_event, stateManager) => {
+      stateManager?.activate?.();
+    });
   }
   if (typeof pan.onBegin === 'function') {
     pan = pan.onBegin(callbacks.onBegin);

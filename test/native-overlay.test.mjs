@@ -349,6 +349,10 @@ function createMockRNGH() {
         config.calls.runOnJS = v;
         return chain;
       },
+      onTouchesDown(cb) {
+        config.handlers.onTouchesDown = cb;
+        return chain;
+      },
       onBegin(cb) {
         config.handlers.onBegin = cb;
         return chain;
@@ -468,6 +472,18 @@ describe('native RNGH drawing gesture & stroke finalization', () => {
     assert.equal(pan.config.calls.minDistance, 0);
     assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
     assert.equal(pan.config.calls.runOnJS, true);
+
+    // Touch-down immediately calls stateManager.activate() to claim the gesture before host pans
+    let activatedOnDown = false;
+    pan.config.handlers.onTouchesDown(
+      { x: 100, y: 200 },
+      {
+        activate: () => {
+          activatedOnDown = true;
+        },
+      }
+    );
+    assert.equal(activatedOnDown, true);
 
     // Simulate a gesture that begins, updates, and is cancelled (onFinalize with success=false)
     pan.config.handlers.onBegin({ x: 100, y: 200 });
