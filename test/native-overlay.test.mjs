@@ -480,8 +480,9 @@ describe('native RNGH drawing gesture & stroke finalization', () => {
     assert.equal(pan.config.calls.minDistance, 0);
     assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
     assert.equal(pan.config.calls.runOnJS, true);
+    assert.equal(pan.config.calls.manualActivation, undefined);
 
-    // Touch-down immediately calls stateManager.activate() to claim the gesture before host pans
+    // Touch-down nudges stateManager.activate() when present (v2) and is a safe no-op when absent (v3)
     let activatedOnDown = false;
     pan.config.handlers.onTouchesDown(
       { x: 100, y: 200 },
@@ -492,6 +493,7 @@ describe('native RNGH drawing gesture & stroke finalization', () => {
       }
     );
     assert.equal(activatedOnDown, true);
+    assert.doesNotThrow(() => pan.config.handlers.onTouchesDown({ x: 100, y: 200 }, undefined));
 
     // Simulate a gesture that begins, updates, and is cancelled (onFinalize with success=false)
     pan.config.handlers.onBegin({ x: 100, y: 200 });
@@ -509,47 +511,60 @@ describe('native RNGH drawing gesture & stroke finalization', () => {
 });
 
 describe('native movable & collapsible pill helpers', () => {
-  it('builds a manually-activated RNGH steal-proof pill pan that distinguishes tap from drag', () => {
+  it('builds an Exclusive(Pan, Tap) pill gesture without manualActivation that handles v2 and v3 tap events', () => {
     const mockRNGH = createMockRNGH();
     const events = [];
-    const pan = buildNativePillGesture(mockRNGH, {
+    const composite = buildNativePillGesture(mockRNGH, {
       onDragStart: () => events.push(['start']),
       onDragUpdate: (tx, ty) => events.push(['update', tx, ty]),
       onDragFinalize: () => events.push(['finalize']),
       onTap: () => events.push(['tap']),
     });
+    assert.equal(composite.composite, 'Exclusive');
+    assert.equal(composite.gestures.length, 2);
+
+    const [pan, tap] = composite.gestures;
     assert.equal(pan.config.kind, 'Pan');
-    assert.equal(pan.config.calls.minDistance, 0);
-    assert.equal(pan.config.calls.manualActivation, true);
+    assert.equal(pan.config.calls.minDistance, PILL_DRAG_SLOP_PX);
+    assert.equal(pan.config.calls.manualActivation, undefined);
     assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
     assert.equal(pan.config.calls.runOnJS, true);
 
-    // Claims the touch on finger-down so the host's gesture handlers can't steal it
-    let activated = false;
-    pan.config.handlers.onTouchesDown({}, { activate: () => { activated = true; } });
-    assert.equal(activated, true);
+    assert.equal(tap.config.kind, 'Tap');
+    assert.equal(tap.config.calls.maxDistance, PILL_DRAG_SLOP_PX);
+    assert.equal(tap.config.calls.runOnJS, true);
 
-    // Quick tap without movement -> onTap, no drag updates
-    pan.config.handlers.onStart({});
-    pan.config.handlers.onUpdate({ translationX: PILL_DRAG_SLOP_PX - 1, translationY: 0 });
-    pan.config.handlers.onEnd({ translationX: PILL_DRAG_SLOP_PX - 1, translationY: 0 });
-    pan.config.handlers.onFinalize({}, true);
+    // RNGH v2 tap end (event, success)
+    tap.config.handlers.onEnd({}, true);
+    tap.config.handlers.onEnd({}, false);
 
-    // Drag past slop -> drag updates and finalize, no tap
+    // RNGH v3 tap end (event with canceled flag, no 2nd arg)
+    tap.config.handlers.onEnd({ canceled: false });
+    tap.config.handlers.onEnd({ canceled: true });
+
+    // Drag lifecycle
     pan.config.handlers.onStart({});
     pan.config.handlers.onUpdate({ translationX: -24, translationY: -40 });
     pan.config.handlers.onEnd({ translationX: -24, translationY: -40 });
     pan.config.handlers.onFinalize({}, true);
 
     assert.deepEqual(events, [
-      ['start'],
       ['tap'],
-      ['finalize'],
+      ['tap'],
       ['start'],
       ['update', -24, -40],
       ['update', -24, -40],
       ['finalize'],
     ]);
+  });
+
+  it('respects custom safeTop when clamping pill positions (e.g. Android status bar)', () => {
+    const screen = { width: 411, height: 891 };
+    const idleSize = { width: 90, height: PILL_HEIGHT };
+    assert.deepEqual(clampPillPosition({ x: 200, y: 12 }, idleSize, screen, 0, 64), {
+      x: 200,
+      y: 64,
+    });
   });
 
   it('computes default corner positions and clamps dragged coordinates within safe screen bounds', () => {

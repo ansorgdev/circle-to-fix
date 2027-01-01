@@ -17,11 +17,13 @@ import {
   PILL_EDGE_MARGIN,
   PILL_HEIGHT,
   PILL_IDLE_DEFAULT_WIDTH,
+  PILL_SAFE_TOP,
   RNGHGestureBuilderLike,
   appendStrokePoint,
   buildNativeDrawPanGesture,
   buildNativeFeedbackPayload,
   buildNativePillGesture,
+  clampPillPosition,
   computeDefaultPillPosition,
   computeNativeDockBottomOffset,
   extractGesturePoint,
@@ -90,6 +92,9 @@ interface ReactNativeModule {
   };
   Platform: {
     OS: string;
+  };
+  StatusBar?: {
+    currentHeight?: number;
   };
   PanResponder: {
     create: (config: Record<string, unknown>) => RNPanResponderInstance;
@@ -366,13 +371,26 @@ function NativeFeedbackOverlayInner({
     ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
     : { width: idlePillWidth, height: PILL_HEIGHT };
 
+  const layoutBox: NativeSize =
+    overlaySize.width > 0 && overlaySize.height > 0 ? overlaySize : screen;
+
+  const pillSafeTop =
+    rn &&
+    rn.Platform.OS === 'android' &&
+    typeof rn.StatusBar?.currentHeight === 'number' &&
+    Number.isFinite(rn.StatusBar.currentHeight) &&
+    rn.StatusBar.currentHeight > 0
+      ? Math.max(PILL_SAFE_TOP, Math.ceil(rn.StatusBar.currentHeight) + 12)
+      : PILL_SAFE_TOP;
+
   const resolvedPillPos = pillPosition
     ? pillPosition
     : computeDefaultPillPosition(
-        screen,
+        layoutBox,
         currentPillSize,
         touchTriggerPosition,
-        bottomOffset
+        bottomOffset,
+        pillSafeTop
       );
 
   useEffect(() => {
@@ -383,6 +401,7 @@ function NativeFeedbackOverlayInner({
           svg: Boolean(svgMod),
           rngh: Boolean(rnghMod),
           armed: isArmed,
+          canDraw,
           pos: resolvedPillPos,
           dragged: pillPosition !== null,
           overlay: overlaySize,
@@ -390,6 +409,7 @@ function NativeFeedbackOverlayInner({
           strokes: strokes.length,
           screen,
           pillW: idlePillWidth,
+          safeTop: pillSafeTop,
         })
     );
   }, [
@@ -397,6 +417,7 @@ function NativeFeedbackOverlayInner({
     svgMod,
     rnghMod,
     isArmed,
+    canDraw,
     resolvedPillPos.x,
     resolvedPillPos.y,
     pillPosition,
@@ -405,6 +426,7 @@ function NativeFeedbackOverlayInner({
     screen.width,
     screen.height,
     idlePillWidth,
+    pillSafeTop,
   ]);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -422,6 +444,7 @@ function NativeFeedbackOverlayInner({
   const pillDragStartRef = useRef<NativePoint | null>(null);
   const pillDragMovedRef = useRef<boolean>(false);
   const overlaySizeRef = useRef<NativeSize>(overlaySize);
+  const pillSafeTopRef = useRef<number>(pillSafeTop);
   const pillLayoutRef = useRef<{
     x: number;
     y: number;
@@ -442,6 +465,7 @@ function NativeFeedbackOverlayInner({
   currentPillSizeRef.current = currentPillSize;
   resolvedPillPosRef.current = resolvedPillPos;
   overlaySizeRef.current = overlaySize;
+  pillSafeTopRef.current = pillSafeTop;
 
   useEffect(() => {
     const prevArmed = prevArmedPillRef.current;
@@ -459,7 +483,14 @@ function NativeFeedbackOverlayInner({
         overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
           ? overlaySizeRef.current
           : screenRef.current;
-      return repositionPillForSizeChange(prevPos, fromSize, toSize, box, 0);
+      return repositionPillForSizeChange(
+        prevPos,
+        fromSize,
+        toSize,
+        box,
+        bottomOffsetRef.current,
+        pillSafeTopRef.current
+      );
     });
   }, [armedPillActive]);
 
@@ -562,12 +593,25 @@ function NativeFeedbackOverlayInner({
       rnghMod.Gesture,
       {
         onBegin: (evt) => {
-          console.log('[circle-to-fix] draw begin');
-          startStroke(extractGesturePoint(evt));
+          const pt = extractGesturePoint(evt);
+          console.log('[circle-to-fix] draw begin ' + JSON.stringify(pt));
+          startStroke(pt);
         },
-        onStart: (evt) => extendStroke(extractGesturePoint(evt)),
+        onStart: (evt) => {
+          const pt = extractGesturePoint(evt);
+          console.log('[circle-to-fix] draw start ' + JSON.stringify(pt));
+          extendStroke(pt);
+        },
         onUpdate: (evt) => extendStroke(extractGesturePoint(evt)),
-        onEnd: () => finishStroke(),
+        onEnd: () => {
+          console.log(
+            '[circle-to-fix] draw end ' +
+              JSON.stringify({
+                points: activeStrokeRef.current?.length ?? 0,
+              })
+          );
+          finishStroke();
+        },
         onFinalize: () => finishStroke(),
       },
       canDraw
@@ -594,6 +638,10 @@ function NativeFeedbackOverlayInner({
   }, [extendStroke, finishStroke, rn, startStroke]);
 
   const handlePillTap = useCallback(() => {
+    console.log(
+      '[circle-to-fix] pill tap ' +
+        JSON.stringify({ armed: armedPillActiveRef.current })
+    );
     if (armedPillActiveRef.current) {
       clearAll();
       return;
@@ -616,22 +664,32 @@ function NativeFeedbackOverlayInner({
       overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
         ? overlaySizeRef.current
         : screenRef.current;
-    const edge = 8;
-    const maxX = Math.max(edge, box.width - size.width - edge);
-    const maxY = Math.max(edge, box.height - size.height - edge);
-    const nextX = Math.min(maxX, Math.max(edge, Math.round(start.x + tx)));
-    const nextY = Math.min(maxY, Math.max(edge, Math.round(start.y + ty)));
-    setPillPosition({ x: nextX, y: nextY });
+    const nextPos = clampPillPosition(
+      { x: start.x + tx, y: start.y + ty },
+      size,
+      box,
+      bottomOffsetRef.current,
+      pillSafeTopRef.current
+    );
+    setPillPosition(nextPos);
   }, []);
 
   const handlePillDragStart = useCallback(() => {
     const layout = pillLayoutRef.current;
-    pillDragStartRef.current = layout
+    const start = layout
       ? { x: layout.x, y: layout.y }
       : resolvedPillPosRef.current;
+    pillDragStartRef.current = start;
+    console.log('[circle-to-fix] pill drag start ' + JSON.stringify(start));
   }, []);
 
   const handlePillDragFinalize = useCallback(() => {
+    if (pillDragStartRef.current) {
+      console.log(
+        '[circle-to-fix] pill drag end ' +
+          JSON.stringify(resolvedPillPosRef.current)
+      );
+    }
     pillDragStartRef.current = null;
   }, []);
 
@@ -916,7 +974,43 @@ function NativeFeedbackOverlayInner({
           top: resolvedPillPos.y,
         };
 
-  const pillNode = showCornerPill ? (
+  const pillVisualStyle = armedPillActive
+    ? {
+        width: PILL_ARMED_SIZE,
+        height: PILL_ARMED_SIZE,
+        borderRadius: PILL_ARMED_SIZE / 2,
+        alignItems: 'center' as const,
+        justifyContent: 'center' as const,
+        backgroundColor: 'rgba(14, 14, 18, 0.94)',
+        borderWidth: 1.5,
+        borderColor: '#FF2D55',
+        shadowColor: '#000000',
+        shadowOpacity: 0.5,
+        shadowRadius: 12,
+        shadowOffset: { width: 0, height: 6 },
+        elevation: 12,
+      }
+    : {
+        height: PILL_HEIGHT,
+        minWidth: PILL_ARMED_SIZE,
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        justifyContent: 'center' as const,
+        gap: 8,
+        backgroundColor: 'rgba(14, 14, 18, 0.92)',
+        borderWidth: 1,
+        borderColor: 'rgba(255, 255, 255, 0.2)',
+        borderRadius: 999,
+        paddingLeft: 13,
+        paddingRight: 16,
+        shadowColor: '#000000',
+        shadowOpacity: 0.45,
+        shadowRadius: 12,
+        shadowOffset: { width: 0, height: 6 },
+        elevation: 10,
+      };
+
+  const pillInnerView = showCornerPill ? (
     <View
       collapsable={false}
       accessible
@@ -926,76 +1020,12 @@ function NativeFeedbackOverlayInner({
           ? 'Cancel circle mode'
           : 'Circle an element to give feedback'
       }
-      pointerEvents={activeStroke ? 'none' : 'auto'}
-      onLayout={(e: {
-        nativeEvent?: {
-          layout?: { x?: number; y?: number; width?: number; height?: number };
-        };
-      }) => {
-        const layout = e?.nativeEvent?.layout;
-        if (layout && typeof layout.x === 'number' && typeof layout.y === 'number') {
-          pillLayoutRef.current = {
-            x: layout.x,
-            y: layout.y,
-            width: typeof layout.width === 'number' ? layout.width : 0,
-            height: typeof layout.height === 'number' ? layout.height : 0,
-          };
-        }
-        if (!armedPillActive) {
-          const w = layout?.width;
-          if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
-            const rounded = Math.round(w);
-            if (Math.abs(rounded - idlePillWidthRef.current) >= 1) {
-              idlePillWidthRef.current = rounded;
-              setIdlePillWidth(rounded);
-            }
-          }
-        }
-      }}
       {...(rnghMod && pillGesture
         ? {}
         : pillPanResponder
           ? pillPanResponder.panHandlers
           : {})}
-      style={
-        armedPillActive
-          ? {
-              ...pillAnchorStyle,
-              width: PILL_ARMED_SIZE,
-              height: PILL_ARMED_SIZE,
-              borderRadius: PILL_ARMED_SIZE / 2,
-              alignItems: 'center',
-              justifyContent: 'center',
-              backgroundColor: 'rgba(14, 14, 18, 0.94)',
-              borderWidth: 1.5,
-              borderColor: '#FF2D55',
-              shadowColor: '#000000',
-              shadowOpacity: 0.5,
-              shadowRadius: 12,
-              shadowOffset: { width: 0, height: 6 },
-              elevation: 12,
-            }
-          : {
-              ...pillAnchorStyle,
-              height: PILL_HEIGHT,
-              minWidth: PILL_ARMED_SIZE,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 8,
-              backgroundColor: 'rgba(14, 14, 18, 0.92)',
-              borderWidth: 1,
-              borderColor: 'rgba(255, 255, 255, 0.2)',
-              borderRadius: 999,
-              paddingLeft: 13,
-              paddingRight: 16,
-              shadowColor: '#000000',
-              shadowOpacity: 0.45,
-              shadowRadius: 12,
-              shadowOffset: { width: 0, height: 6 },
-              elevation: 10,
-            }
-      }
+      style={pillVisualStyle}
     >
       {armedPillActive ? (
         <Text
@@ -1055,22 +1085,38 @@ function NativeFeedbackOverlayInner({
         { zIndex, elevation: zIndex },
       ]}
     >
-      {/* Full-screen touch capture layer while circle mode is active */}
+      {/* Full-screen touch capture layer while circle mode is active.
+          Keep position:'absolute' OUTSIDE GestureDetector with an explicit-size
+          in-flow child so RNGH v3's host GestureDetector gets full-screen bounds
+          instead of collapsing to 0x0. */}
       {canDraw &&
         (rnghMod && drawPanGesture ? (
-          <rnghMod.GestureDetector gesture={drawPanGesture}>
-            <View
-              collapsable={false}
-              pointerEvents="box-only"
-              style={StyleSheet.absoluteFillObject}
-            />
-          </rnghMod.GestureDetector>
+          <View
+            collapsable={false}
+            pointerEvents="auto"
+            style={StyleSheet.absoluteFillObject}
+          >
+            <rnghMod.GestureDetector gesture={drawPanGesture}>
+              <View
+                collapsable={false}
+                pointerEvents="box-only"
+                style={{
+                  width: layoutBox.width,
+                  height: layoutBox.height,
+                  backgroundColor: 'rgba(0, 0, 0, 0.001)',
+                }}
+              />
+            </rnghMod.GestureDetector>
+          </View>
         ) : (
           panResponder && (
             <View
               collapsable={false}
               pointerEvents="box-only"
-              style={StyleSheet.absoluteFillObject}
+              style={[
+                StyleSheet.absoluteFillObject,
+                { backgroundColor: 'rgba(0, 0, 0, 0.001)' },
+              ]}
               {...panResponder.panHandlers}
             />
           )
@@ -1080,8 +1126,8 @@ function NativeFeedbackOverlayInner({
       {allStrokes.length > 0 && svgMod && (
         <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
           <svgMod.Svg
-            width={screen.width}
-            height={screen.height}
+            width={layoutBox.width}
+            height={layoutBox.height}
             style={StyleSheet.absoluteFillObject}
           >
             {allStrokes.map((stroke, idx) => {
@@ -1112,15 +1158,53 @@ function NativeFeedbackOverlayInner({
         </View>
       )}
 
-      {/* Draggable floating Circle pill / compact ✕ Cancel chip (hidden during capture) */}
-      {pillNode &&
-        (rnghMod && pillGesture ? (
-          <rnghMod.GestureDetector gesture={pillGesture}>
-            {pillNode}
-          </rnghMod.GestureDetector>
-        ) : (
-          pillNode
-        ))}
+      {/* Draggable floating Circle pill / compact ✕ Cancel chip (hidden during capture).
+          Outer View owns position:'absolute' and onLayout so RNGH v3's host
+          GestureDetector wraps an in-flow sized View and matches its hit rect. */}
+      {pillInnerView && (
+        <View
+          collapsable={false}
+          pointerEvents={activeStroke ? 'none' : 'auto'}
+          onLayout={(e: {
+            nativeEvent?: {
+              layout?: { x?: number; y?: number; width?: number; height?: number };
+            };
+          }) => {
+            const layout = e?.nativeEvent?.layout;
+            if (
+              layout &&
+              typeof layout.x === 'number' &&
+              typeof layout.y === 'number'
+            ) {
+              pillLayoutRef.current = {
+                x: layout.x,
+                y: layout.y,
+                width: typeof layout.width === 'number' ? layout.width : 0,
+                height: typeof layout.height === 'number' ? layout.height : 0,
+              };
+            }
+            if (!armedPillActive) {
+              const w = layout?.width;
+              if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+                const rounded = Math.round(w);
+                if (Math.abs(rounded - idlePillWidthRef.current) >= 1) {
+                  idlePillWidthRef.current = rounded;
+                  setIdlePillWidth(rounded);
+                }
+              }
+            }
+          }}
+          style={pillAnchorStyle}
+        >
+          {rnghMod && pillGesture ? (
+            <rnghMod.GestureDetector gesture={pillGesture}>
+              {pillInnerView}
+            </rnghMod.GestureDetector>
+          ) : (
+            pillInnerView
+          )}
+        </View>
+      )}
 
       {/* Floating note dock once at least one circle is drawn (hidden during capture) */}
       {hasStrokes && !capturing && (

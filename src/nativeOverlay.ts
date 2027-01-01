@@ -27,6 +27,7 @@ export interface RNGHGestureEventLike {
   absoluteY?: number;
   translationX?: number;
   translationY?: number;
+  canceled?: boolean;
 }
 
 export interface RNGHStateManagerLike {
@@ -91,7 +92,7 @@ export const NATIVE_DRAW_PAN_CONFIG = {
 } as const;
 
 export const PILL_EDGE_MARGIN = 16;
-export const PILL_SAFE_TOP = 48;
+export const PILL_SAFE_TOP = 56;
 export const PILL_DEFAULT_BOTTOM = 20;
 export const PILL_HEIGHT = 44;
 export const PILL_IDLE_DEFAULT_WIDTH = 96;
@@ -527,17 +528,18 @@ export function buildNativeDrawPanGesture(
   if (typeof pan.runOnJS === 'function') {
     pan = pan.runOnJS(NATIVE_DRAW_PAN_CONFIG.runOnJS);
   }
-  if (typeof pan.manualActivation === 'function') {
-    pan = pan.manualActivation(true);
-  }
+  // Do NOT set manualActivation(true): in RNGH v3 with runOnJS(true),
+  // stateManager is omitted from touch callbacks and manualActivation would
+  // permanently deadlock activation. Native minDistance(0) activates
+  // synchronously on the UI thread; onTouchesDown still nudges stateManager
+  // when available (RNGH v2).
   if (typeof pan.onTouchesDown === 'function') {
     pan = pan.onTouchesDown((_event, stateManager) => {
-      stateManager?.activate?.();
-    });
-  }
-  if (typeof pan.onTouchesUp === 'function') {
-    pan = pan.onTouchesUp((_event, stateManager) => {
-      stateManager?.end?.();
+      try {
+        stateManager?.activate?.();
+      } catch {
+        // Safe fallback: native minDistance(0) activates automatically
+      }
     });
   }
   if (typeof pan.onBegin === 'function') {
@@ -566,29 +568,10 @@ export function buildNativeDrawPanGesture(
 export function buildNativePillGesture(
   gestureBuilder: RNGHGestureBuilderLike,
   callbacks: NativePillGestureCallbacks
-): RNGHPanGestureLike {
-  // Single manually-activated Pan that claims the touch on finger-down, so the
-  // host app's gesture handlers can't steal a pill drag (or a tap) mid-way.
-  let pan = gestureBuilder.Pan();
-  if (typeof pan.minDistance === 'function') {
-    pan = pan.minDistance(0);
-  }
-  if (typeof pan.manualActivation === 'function') {
-    pan = pan.manualActivation(true);
-  }
-  if (typeof pan.shouldCancelWhenOutside === 'function') {
-    pan = pan.shouldCancelWhenOutside(false);
-  }
-  if (typeof pan.runOnJS === 'function') {
-    pan = pan.runOnJS(true);
-  }
-  if (typeof pan.onTouchesDown === 'function') {
-    pan = pan.onTouchesDown((_event, stateManager) => {
-      stateManager?.activate?.();
-    });
-  }
-  let moved = false;
-  const readTranslation = (e: { translationX?: number; translationY?: number } | undefined) => {
+): unknown {
+  const readTranslation = (
+    e: { translationX?: number; translationY?: number } | undefined
+  ) => {
     const tx =
       e && typeof e.translationX === 'number' && Number.isFinite(e.translationX)
         ? e.translationX
@@ -599,32 +582,32 @@ export function buildNativePillGesture(
         : 0;
     return { tx, ty };
   };
+
+  let pan = gestureBuilder.Pan();
+  if (typeof pan.minDistance === 'function') {
+    pan = pan.minDistance(PILL_DRAG_SLOP_PX);
+  }
+  if (typeof pan.shouldCancelWhenOutside === 'function') {
+    pan = pan.shouldCancelWhenOutside(false);
+  }
+  if (typeof pan.runOnJS === 'function') {
+    pan = pan.runOnJS(true);
+  }
   if (typeof pan.onStart === 'function') {
     pan = pan.onStart(() => {
-      moved = false;
       callbacks.onDragStart();
     });
   }
   if (typeof pan.onUpdate === 'function') {
     pan = pan.onUpdate((e) => {
-      const { tx, ty } = readTranslation(e as { translationX?: number; translationY?: number });
-      if (!moved && Math.hypot(tx, ty) >= PILL_DRAG_SLOP_PX) {
-        moved = true;
-      }
-      if (moved) {
-        callbacks.onDragUpdate(tx, ty);
-      }
+      const { tx, ty } = readTranslation(e);
+      callbacks.onDragUpdate(tx, ty);
     });
   }
   if (typeof pan.onEnd === 'function') {
     pan = pan.onEnd((e) => {
-      const { tx, ty } = readTranslation(e as { translationX?: number; translationY?: number });
-      const dragged = moved || Math.hypot(tx, ty) >= PILL_DRAG_SLOP_PX;
-      if (dragged) {
-        callbacks.onDragUpdate(tx, ty);
-      } else {
-        callbacks.onTap();
-      }
+      const { tx, ty } = readTranslation(e);
+      callbacks.onDragUpdate(tx, ty);
     });
   }
   if (typeof pan.onFinalize === 'function') {
@@ -632,13 +615,39 @@ export function buildNativePillGesture(
       callbacks.onDragFinalize();
     });
   }
+
+  let tap = gestureBuilder.Tap();
+  if (typeof tap.maxDistance === 'function') {
+    tap = tap.maxDistance(PILL_DRAG_SLOP_PX);
+  }
+  if (typeof tap.runOnJS === 'function') {
+    tap = tap.runOnJS(true);
+  }
+  if (typeof tap.onEnd === 'function') {
+    tap = tap.onEnd((e, success) => {
+      // RNGH v2 passes boolean `success` as 2nd arg; RNGH v3 sets `e.canceled`.
+      const succeeded =
+        typeof success === 'boolean' ? success : !e?.canceled;
+      if (succeeded) {
+        callbacks.onTap();
+      }
+    });
+  }
+
+  if (typeof gestureBuilder.Exclusive === 'function') {
+    return gestureBuilder.Exclusive(pan, tap);
+  }
+  if (typeof gestureBuilder.Race === 'function') {
+    return gestureBuilder.Race(pan, tap);
+  }
   return pan;
 }
 
 function getSafePillBounds(
   pillSize: NativeSize,
   screen: { width: number; height: number },
-  bottomOffset: number
+  bottomOffset: number,
+  safeTop: number = PILL_SAFE_TOP
 ): { minX: number; maxX: number; minY: number; maxY: number } {
   const safeW = Number.isFinite(screen.width) && screen.width > 0 ? screen.width : 390;
   const safeH = Number.isFinite(screen.height) && screen.height > 0 ? screen.height : 844;
@@ -646,10 +655,12 @@ function getSafePillBounds(
   const ph = Number.isFinite(pillSize.height) && pillSize.height > 0 ? pillSize.height : PILL_HEIGHT;
   const safeBottomOffset =
     Number.isFinite(bottomOffset) && bottomOffset > 0 ? Math.round(bottomOffset) : 0;
+  const resolvedTop =
+    Number.isFinite(safeTop) && safeTop >= 0 ? Math.round(safeTop) : PILL_SAFE_TOP;
 
   const minX = PILL_EDGE_MARGIN;
   const maxX = Math.max(minX, safeW - PILL_EDGE_MARGIN - pw);
-  const minY = PILL_SAFE_TOP;
+  const minY = resolvedTop;
   const maxY = Math.max(minY, safeH - (safeBottomOffset + PILL_DEFAULT_BOTTOM) - ph);
   return { minX, maxX, minY, maxY };
 }
@@ -661,12 +672,14 @@ export function clampPillPosition(
   pos: NativePoint,
   pillSize: NativeSize,
   screen: { width: number; height: number },
-  bottomOffset: number = 0
+  bottomOffset: number = 0,
+  safeTop: number = PILL_SAFE_TOP
 ): NativePoint {
   const { minX, maxX, minY, maxY } = getSafePillBounds(
     pillSize,
     screen,
-    bottomOffset
+    bottomOffset,
+    safeTop
   );
   const x = Number.isFinite(pos.x) ? pos.x : maxX;
   const y = Number.isFinite(pos.y) ? pos.y : maxY;
@@ -684,12 +697,14 @@ export function computeDefaultPillPosition(
   screen: { width: number; height: number },
   pillSize: NativeSize,
   position: FeedbackTouchTriggerPosition = 'bottom-right',
-  bottomOffset: number = 0
+  bottomOffset: number = 0,
+  safeTop: number = PILL_SAFE_TOP
 ): NativePoint {
   const { minX, maxX, maxY } = getSafePillBounds(
     pillSize,
     screen,
-    bottomOffset
+    bottomOffset,
+    safeTop
   );
   return {
     x: Math.round(position === 'bottom-left' ? minX : maxX),
@@ -707,7 +722,8 @@ export function repositionPillForSizeChange(
   fromSize: NativeSize,
   toSize: NativeSize,
   screen: { width: number; height: number },
-  bottomOffset: number = 0
+  bottomOffset: number = 0,
+  safeTop: number = PILL_SAFE_TOP
 ): NativePoint {
   const centerX = pos.x + fromSize.width / 2;
   const centerY = pos.y + fromSize.height / 2;
@@ -718,6 +734,7 @@ export function repositionPillForSizeChange(
     },
     toSize,
     screen,
-    bottomOffset
+    bottomOffset,
+    safeTop
   );
 }
