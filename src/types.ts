@@ -81,7 +81,11 @@ export interface FeedbackCapturePayload {
 }
 
 export interface WebFeedbackOverlayProps {
-  /** Local feedback receiver endpoint. Defaults to `http://127.0.0.1:4545/feedback`. */
+  /**
+   * Local feedback receiver endpoint. Defaults to the injected env var
+   * (`VITE_/NEXT_PUBLIC_/EXPO_PUBLIC_/REACT_APP_CIRCLE_TO_FIX_ENDPOINT`) or
+   * `http://127.0.0.1:4545/feedback`.
+   */
   endpoint?: string;
   /** Optional session token sent via `X-Feedback-Token` header (printed by `npx circle-to-fix` on startup). */
   token?: string;
@@ -123,6 +127,7 @@ declare global {
       readonly DEV?: boolean;
       readonly MODE?: string;
       readonly VITE_CIRCLE_TO_FIX_TOKEN?: string;
+      readonly VITE_CIRCLE_TO_FIX_ENDPOINT?: string;
       readonly [key: string]: unknown;
     };
   }

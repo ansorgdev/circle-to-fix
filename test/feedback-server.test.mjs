@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildDevEnv } from '../scripts/dev-web-feedback.mjs';
 import {
   buildAgentPrompt,
+  buildFeedbackEndpoint,
   createFeedbackServer,
+  DEFAULT_PORT,
+  findAvailablePort,
   isOriginAllowed,
   parseArgs,
   resolveSessionToken,
@@ -17,6 +22,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const SERVER_SCRIPT = path.join(REPO_ROOT, 'scripts', 'feedback-server.mjs');
+const DEV_SCRIPT = path.join(REPO_ROOT, 'scripts', 'dev-web-feedback.mjs');
 
 const TINY_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -84,12 +90,31 @@ describe('parseArgs', () => {
       {}
     );
     assert.equal(parsed.port, '4600');
+    assert.equal(parsed.portExplicit, true);
     assert.equal(parsed.host, '0.0.0.0');
     assert.equal(parsed.token, 'secret123');
     assert.deepEqual(parsed.allowOrigins, ['https://a.test', 'https://b.test']);
     assert.equal(parsed.maxCaptures, '25');
     assert.equal(parsed.t3Thread, 'thr_123');
     assert.equal(parsed.t3Bin, '/custom/t3');
+  });
+
+  it('tracks portExplicit for default, --port, and FEEDBACK_PORT', () => {
+    const def = parseArgs([], {});
+    assert.equal(def.port, String(DEFAULT_PORT));
+    assert.equal(def.portExplicit, false);
+
+    const blankEnv = parseArgs([], { FEEDBACK_PORT: '   ' });
+    assert.equal(blankEnv.port, String(DEFAULT_PORT));
+    assert.equal(blankEnv.portExplicit, false);
+
+    const fromEnv = parseArgs([], { FEEDBACK_PORT: '4555' });
+    assert.equal(fromEnv.port, '4555');
+    assert.equal(fromEnv.portExplicit, true);
+
+    const fromFlag = parseArgs(['--port', '4545'], {});
+    assert.equal(fromFlag.port, '4545');
+    assert.equal(fromFlag.portExplicit, true);
   });
 });
 
@@ -399,8 +424,8 @@ fs.writeFileSync(${JSON.stringify(outFile)}, Buffer.concat(chunks).toString('utf
   });
 });
 
-describe('CLI EADDRINUSE handling', () => {
-  it('exits cleanly with a helpful message when port is already in use', async () => {
+describe('CLI EADDRINUSE handling & auto port selection', () => {
+  it('exits cleanly with a helpful message when explicit --port is already in use', async () => {
     const dir = makeTempDir();
     const { port, close } = await startServer({
       feedbackDir: dir,
@@ -428,6 +453,306 @@ describe('CLI EADDRINUSE handling', () => {
       assert.equal(stderr.includes('at Server.setupListenHandle'), false);
     } finally {
       await close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exits cleanly with EADDRINUSE message when explicit FEEDBACK_PORT is already in use', async () => {
+    const dir = makeTempDir();
+    const { port, close } = await startServer({
+      feedbackDir: dir,
+      cwd: dir,
+      token: null,
+    });
+
+    try {
+      const child = spawn(process.execPath, [SERVER_SCRIPT, '--no-token'], {
+        cwd: dir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, FEEDBACK_PORT: String(port) },
+      });
+
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+
+      const exitCode = await new Promise((resolve) =>
+        child.on('exit', resolve)
+      );
+      assert.equal(exitCode, 1);
+      assert.ok(stderr.includes(`Port ${port} is already in use`));
+    } finally {
+      await close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('findAvailablePort skips busy ports and picks the first free port', async () => {
+    const blockers = [];
+    const bindBlocker = (port) =>
+      new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.once('error', reject);
+        s.listen({ port, host: '127.0.0.1', exclusive: true }, () => {
+          blockers.push(s);
+          resolve(s.address().port);
+        });
+      });
+
+    try {
+      const start = await findAvailablePort({ startPort: 4610, host: '127.0.0.1' });
+      await bindBlocker(start);
+      // Also occupy start + 1 if available so we verify skipping multiple busy ports
+      try {
+        await bindBlocker(start + 1);
+      } catch {
+        // already occupied externally, still skipped
+      }
+
+      const chosen = await findAvailablePort({
+        startPort: start,
+        host: '127.0.0.1',
+      });
+      assert.ok(
+        chosen >= start + 2,
+        `Expected port >= ${start + 2}, got ${chosen}`
+      );
+    } finally {
+      await Promise.all(
+        blockers.map((s) => new Promise((resolve) => s.close(resolve)))
+      );
+    }
+  });
+
+  it('auto-selects a free port and logs it clearly when default port 4545 is in use', async () => {
+    const dir = makeTempDir();
+    let blocker = null;
+
+    // Occupy DEFAULT_PORT (4545) unless something on the host is already holding it
+    await new Promise((resolve) => {
+      const s = net.createServer();
+      s.once('error', () => resolve());
+      s.listen({ port: DEFAULT_PORT, host: '127.0.0.1', exclusive: true }, () => {
+        blocker = s;
+        resolve();
+      });
+    });
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.FEEDBACK_PORT;
+
+    const child = spawn(
+      process.execPath,
+      [SERVER_SCRIPT, '--dir', path.join(dir, '.feedback'), '--no-token'],
+      { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: cleanEnv }
+    );
+
+    try {
+      let stdout = '';
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+
+      const match = await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`Timed out waiting for auto-selected port. stdout=${stdout} stderr=${stderr}`)),
+          5000
+        );
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString();
+          const m =
+            /Listening on http:\/\/127\.0\.0\.1:(\d+) \(auto-selected: 4545 in use\)/.exec(
+              stdout
+            );
+          if (m) {
+            clearTimeout(timer);
+            resolve(m);
+          }
+        });
+        child.on('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`CLI exited early (${code}). stdout=${stdout} stderr=${stderr}`));
+        });
+      });
+
+      const chosenPort = Number(match[1]);
+      assert.ok(chosenPort > DEFAULT_PORT);
+
+      const health = await fetch(`http://127.0.0.1:${chosenPort}/health`);
+      assert.equal(health.status, 200);
+    } finally {
+      if (child.exitCode === null) {
+        const exited = new Promise((resolve) => child.once('exit', resolve));
+        child.kill('SIGTERM');
+        await exited;
+      }
+      if (blocker) {
+        await new Promise((resolve) => blocker.close(resolve));
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildFeedbackEndpoint & circle-to-fix-dev env injection', () => {
+  it('formats loopback and non-loopback endpoints properly', () => {
+    assert.equal(
+      buildFeedbackEndpoint('127.0.0.1', 4546),
+      'http://127.0.0.1:4546/feedback'
+    );
+    assert.equal(
+      buildFeedbackEndpoint('localhost', 4546),
+      'http://127.0.0.1:4546/feedback'
+    );
+    assert.equal(
+      buildFeedbackEndpoint('0.0.0.0', 4546),
+      'http://127.0.0.1:4546/feedback'
+    );
+    assert.equal(
+      buildFeedbackEndpoint('192.168.1.42', 4546),
+      'http://192.168.1.42:4546/feedback'
+    );
+    assert.equal(
+      buildFeedbackEndpoint('fe80::1', 4546),
+      'http://[fe80::1]:4546/feedback'
+    );
+  });
+
+  it('buildDevEnv injects all four endpoint and token vars without overwriting user-set values', () => {
+    const env = buildDevEnv(
+      {
+        VITE_CIRCLE_TO_FIX_ENDPOINT: 'http://custom:9000/feedback',
+        EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN: 'user-token',
+      },
+      {
+        endpoint: 'http://127.0.0.1:4546/feedback',
+        token: 'auto-token',
+      }
+    );
+
+    assert.equal(env.VITE_CIRCLE_TO_FIX_ENDPOINT, 'http://custom:9000/feedback');
+    assert.equal(
+      env.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT,
+      'http://127.0.0.1:4546/feedback'
+    );
+    assert.equal(
+      env.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT,
+      'http://127.0.0.1:4546/feedback'
+    );
+    assert.equal(
+      env.REACT_APP_CIRCLE_TO_FIX_ENDPOINT,
+      'http://127.0.0.1:4546/feedback'
+    );
+
+    assert.equal(env.VITE_CIRCLE_TO_FIX_TOKEN, 'auto-token');
+    assert.equal(env.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN, 'auto-token');
+    assert.equal(env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN, 'user-token');
+    assert.equal(env.REACT_APP_CIRCLE_TO_FIX_TOKEN, 'auto-token');
+  });
+
+  it('circle-to-fix-dev injects all four endpoint + token env vars into the spawned dev command and preserves pre-set overrides', async () => {
+    const dir = makeTempDir('c2f-dev-env-');
+    const outFile = path.join(dir, 'received-env.json');
+    const fakeDevScript = path.join(dir, 'fake-dev.mjs');
+    fs.writeFileSync(
+      fakeDevScript,
+      `import fs from 'node:fs';
+const keys = [
+  'VITE_CIRCLE_TO_FIX_ENDPOINT',
+  'NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT',
+  'EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT',
+  'REACT_APP_CIRCLE_TO_FIX_ENDPOINT',
+  'VITE_CIRCLE_TO_FIX_TOKEN',
+  'NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN',
+  'EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN',
+  'REACT_APP_CIRCLE_TO_FIX_TOKEN',
+];
+const captured = {};
+for (const k of keys) captured[k] = process.env[k] ?? null;
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(captured, null, 2));
+`,
+      'utf8'
+    );
+
+    const freePort = await findAvailablePort({ startPort: 4650, host: '127.0.0.1' });
+
+    const baseEnv = { ...process.env };
+    for (const prefix of ['VITE', 'NEXT_PUBLIC', 'EXPO_PUBLIC', 'REACT_APP']) {
+      delete baseEnv[`${prefix}_CIRCLE_TO_FIX_ENDPOINT`];
+      delete baseEnv[`${prefix}_CIRCLE_TO_FIX_TOKEN`];
+    }
+    delete baseEnv.FEEDBACK_PORT;
+    delete baseEnv.FEEDBACK_TOKEN;
+
+    try {
+      // 1. All 4 endpoint vars + all 4 token vars injected with no pre-set overrides
+      const run1 = spawnSync(
+        process.execPath,
+        [DEV_SCRIPT, '--port', String(freePort), '--', 'node', 'fake-dev.mjs'],
+        {
+          cwd: dir,
+          env: baseEnv,
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      assert.equal(run1.status, 0, `dev launcher failed: ${run1.stderr}\n${run1.stdout}`);
+
+      const persistedToken = fs
+        .readFileSync(path.join(dir, '.feedback', '.token'), 'utf8')
+        .trim();
+      assert.ok(persistedToken.length >= 32);
+
+      const expectedEndpoint = `http://127.0.0.1:${freePort}/feedback`;
+      const env1 = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.equal(env1.VITE_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env1.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env1.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env1.REACT_APP_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env1.VITE_CIRCLE_TO_FIX_TOKEN, persistedToken);
+      assert.equal(env1.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN, persistedToken);
+      assert.equal(env1.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN, persistedToken);
+      assert.equal(env1.REACT_APP_CIRCLE_TO_FIX_TOKEN, persistedToken);
+
+      // 2. Pre-set user env vars are preserved (not overwritten), and --no-token still sets endpoint vars
+      const run2 = spawnSync(
+        process.execPath,
+        [
+          DEV_SCRIPT,
+          '--port',
+          String(freePort),
+          '--no-token',
+          '--',
+          'node',
+          'fake-dev.mjs',
+        ],
+        {
+          cwd: dir,
+          env: {
+            ...baseEnv,
+            VITE_CIRCLE_TO_FIX_ENDPOINT: 'http://override.local:9999/feedback',
+          },
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      assert.equal(run2.status, 0, `dev launcher (--no-token) failed: ${run2.stderr}`);
+
+      const env2 = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.equal(
+        env2.VITE_CIRCLE_TO_FIX_ENDPOINT,
+        'http://override.local:9999/feedback'
+      );
+      assert.equal(env2.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env2.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env2.REACT_APP_CIRCLE_TO_FIX_ENDPOINT, expectedEndpoint);
+      assert.equal(env2.VITE_CIRCLE_TO_FIX_TOKEN, null);
+      assert.equal(env2.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN, null);
+      assert.equal(env2.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN, null);
+      assert.equal(env2.REACT_APP_CIRCLE_TO_FIX_TOKEN, null);
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -819,6 +1144,12 @@ describe('built package exports', () => {
     assert.ok(distEsm.includes('import.meta.env.VITE_CIRCLE_TO_FIX_TOKEN'));
     assert.ok(distEsm.includes('process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN'));
     assert.ok(distEsm.includes('process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN'));
+    assert.ok(distEsm.includes('process.env.REACT_APP_CIRCLE_TO_FIX_TOKEN'));
+    assert.ok(distEsm.includes('import.meta.env.VITE_CIRCLE_TO_FIX_ENDPOINT'));
+    assert.ok(distEsm.includes('process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT'));
+    assert.ok(distEsm.includes('process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT'));
+    assert.ok(distEsm.includes('process.env.REACT_APP_CIRCLE_TO_FIX_ENDPOINT'));
+    assert.ok(distEsm.includes('process.env.VITE_CIRCLE_TO_FIX_ENDPOINT'));
     assert.ok(distEsm.includes('import.meta.env.PROD'));
     assert.ok(distEsm.includes('import.meta.env.MODE'));
     assert.ok(distEsm.includes('process.env.NODE_ENV'));

@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { parseArgs, resolveSessionToken } from './feedback-server.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  buildFeedbackEndpoint,
+  parseArgs,
+  resolveSessionToken,
+} from './feedback-server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +34,7 @@ Runs the circle-to-fix feedback receiver alongside your dev server
 (defaults to \`npx expo start --web\`).
 
 Server options (forwarded to circle-to-fix):
-  --port <port>           Port to listen on (default: 4545, env: FEEDBACK_PORT)
+  --port <port>           Port to listen on (default: auto from 4545, env: FEEDBACK_PORT)
   --host <host>           Host/interface to bind (default: 127.0.0.1, env: FEEDBACK_HOST)
   --dir <dir>             Output directory (default: ./.feedback, env: FEEDBACK_DIR)
   --token <token>         Require X-Feedback-Token / ?token= auth
@@ -85,74 +90,30 @@ function splitArgs(rawArgs) {
   };
 }
 
-const { serverArgs, customCommand } = splitArgs(process.argv.slice(2));
-
-if (serverArgs.includes('--help') || serverArgs.includes('-h')) {
-  printHelp();
-  process.exit(0);
-}
-
-const defaultCommand = [
-  process.platform === 'win32' ? 'npx.cmd' : 'npx',
-  'expo',
-  'start',
-  '--web',
-];
-const [devCmd, ...devArgs] =
-  customCommand.length > 0 ? customCommand : defaultCommand;
-
-// Resolve & persist the shared session token so the dev server receives it via env automatically.
-let sharedToken = null;
-try {
-  const parsed = parseArgs(serverArgs, process.env);
-  const feedbackDir = parsed.dir
-    ? path.resolve(CWD, parsed.dir)
-    : path.join(CWD, '.feedback');
-  sharedToken = resolveSessionToken({
-    host: parsed.host,
-    token: parsed.token,
-    noToken: parsed.noToken,
-    feedbackDir,
-  });
-} catch {
-  // Let feedback-server.mjs report any invalid CLI flag cleanly.
-}
-
-const serverEnv = sharedToken
-  ? { ...process.env, FEEDBACK_TOKEN: sharedToken }
-  : process.env;
-
-const devEnv = sharedToken
-  ? {
-      ...process.env,
-      VITE_CIRCLE_TO_FIX_TOKEN:
-        process.env.VITE_CIRCLE_TO_FIX_TOKEN || sharedToken,
-      NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN:
-        process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN || sharedToken,
-      EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN:
-        process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN || sharedToken,
-      REACT_APP_CIRCLE_TO_FIX_TOKEN:
-        process.env.REACT_APP_CIRCLE_TO_FIX_TOKEN || sharedToken,
-    }
-  : process.env;
-
-const feedbackServer = spawn(
-  process.execPath,
-  [path.join(__dirname, 'feedback-server.mjs'), ...serverArgs],
-  {
-    cwd: CWD,
-    stdio: 'inherit',
-    env: serverEnv,
+export function buildDevEnv(baseEnv, { endpoint, token } = {}) {
+  const nextEnv = { ...baseEnv };
+  if (endpoint) {
+    nextEnv.VITE_CIRCLE_TO_FIX_ENDPOINT =
+      baseEnv.VITE_CIRCLE_TO_FIX_ENDPOINT || endpoint;
+    nextEnv.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT =
+      baseEnv.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT || endpoint;
+    nextEnv.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT =
+      baseEnv.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT || endpoint;
+    nextEnv.REACT_APP_CIRCLE_TO_FIX_ENDPOINT =
+      baseEnv.REACT_APP_CIRCLE_TO_FIX_ENDPOINT || endpoint;
   }
-);
-
-const devProcess = spawn(devCmd, devArgs, {
-  cwd: CWD,
-  stdio: 'inherit',
-  env: devEnv,
-  shell: process.platform === 'win32',
-  detached: process.platform !== 'win32',
-});
+  if (token) {
+    nextEnv.VITE_CIRCLE_TO_FIX_TOKEN =
+      baseEnv.VITE_CIRCLE_TO_FIX_TOKEN || token;
+    nextEnv.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN =
+      baseEnv.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN || token;
+    nextEnv.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN =
+      baseEnv.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN || token;
+    nextEnv.REACT_APP_CIRCLE_TO_FIX_TOKEN =
+      baseEnv.REACT_APP_CIRCLE_TO_FIX_TOKEN || token;
+  }
+  return nextEnv;
+}
 
 function killProcessTree(child) {
   if (!child || child.killed || typeof child.pid !== 'number') return;
@@ -182,25 +143,155 @@ function killProcessTree(child) {
   }
 }
 
-let shuttingDown = false;
-function shutdown(code = 0) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  killProcessTree(feedbackServer);
-  killProcessTree(devProcess);
-  process.exit(code);
+async function runCli() {
+  const { serverArgs, customCommand } = splitArgs(process.argv.slice(2));
+
+  if (serverArgs.includes('--help') || serverArgs.includes('-h')) {
+    printHelp();
+    process.exit(0);
+  }
+
+  const defaultCommand = [
+    process.platform === 'win32' ? 'npx.cmd' : 'npx',
+    'expo',
+    'start',
+    '--web',
+  ];
+  const [devCmd, ...devArgs] =
+    customCommand.length > 0 ? customCommand : defaultCommand;
+
+  // Resolve & persist the shared session token so the dev server receives it via env automatically.
+  let sharedToken = null;
+  try {
+    const parsed = parseArgs(serverArgs, process.env);
+    const feedbackDir = parsed.dir
+      ? path.resolve(CWD, parsed.dir)
+      : path.join(CWD, '.feedback');
+    sharedToken = resolveSessionToken({
+      host: parsed.host,
+      token: parsed.token,
+      noToken: parsed.noToken,
+      feedbackDir,
+    });
+  } catch {
+    // Let feedback-server.mjs report any invalid CLI flag cleanly.
+  }
+
+  const serverEnv = sharedToken
+    ? { ...process.env, FEEDBACK_TOKEN: sharedToken }
+    : process.env;
+
+  let devProcess = null;
+  let shuttingDown = false;
+
+  const feedbackServer = spawn(
+    process.execPath,
+    [path.join(__dirname, 'feedback-server.mjs'), ...serverArgs],
+    {
+      cwd: CWD,
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      env: serverEnv,
+    }
+  );
+
+  function shutdown(code = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    killProcessTree(feedbackServer);
+    killProcessTree(devProcess);
+    process.exit(code);
+  }
+
+  process.on('SIGINT', () => shutdown(0));
+  process.on('SIGTERM', () => shutdown(0));
+
+  let listenInfo;
+  try {
+    listenInfo = await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        feedbackServer.off('message', onMessage);
+        feedbackServer.off('exit', onExit);
+        feedbackServer.off('error', onError);
+      };
+      const onMessage = (msg) => {
+        if (msg && typeof msg === 'object' && msg.type === 'listening') {
+          cleanup();
+          resolve(msg);
+        }
+      };
+      const onExit = (code) => {
+        cleanup();
+        const err = new Error(`Server exited during startup with code ${code ?? 1}`);
+        err.exitCode = code ?? 1;
+        reject(err);
+      };
+      const onError = (err) => {
+        cleanup();
+        reject(err);
+      };
+      feedbackServer.on('message', onMessage);
+      feedbackServer.once('exit', onExit);
+      feedbackServer.once('error', onError);
+    });
+  } catch (err) {
+    if (shuttingDown) return;
+    if (err && typeof err.exitCode === 'number') {
+      process.exit(err.exitCode);
+    }
+    console.error(
+      `[circle-to-fix] Failed to start feedback server: ${err instanceof Error ? err.message : String(err)}`
+    );
+    shutdown(1);
+    return;
+  }
+
+  if (feedbackServer.connected) {
+    feedbackServer.disconnect();
+  }
+
+  feedbackServer.on('exit', (code) => {
+    if (!shuttingDown && code && code !== 0) {
+      console.error(`[circle-to-fix] Server exited unexpectedly with code ${code}`);
+      shutdown(code);
+    }
+  });
+
+  const feedbackEndpoint = buildFeedbackEndpoint(listenInfo.host, listenInfo.port);
+  const devEnv = buildDevEnv(process.env, {
+    endpoint: feedbackEndpoint,
+    token: sharedToken,
+  });
+
+  devProcess = spawn(devCmd, devArgs, {
+    cwd: CWD,
+    stdio: 'inherit',
+    env: devEnv,
+    shell: process.platform === 'win32',
+    detached: process.platform !== 'win32',
+  });
+
+  devProcess.on('exit', (code) => {
+    shutdown(code ?? 0);
+  });
 }
 
-process.on('SIGINT', () => shutdown(0));
-process.on('SIGTERM', () => shutdown(0));
-
-devProcess.on('exit', (code) => {
-  shutdown(code ?? 0);
-});
-
-feedbackServer.on('exit', (code) => {
-  if (!shuttingDown && code && code !== 0) {
-    console.error(`[circle-to-fix] Server exited unexpectedly with code ${code}`);
-    shutdown(code);
+function isDirectEntry(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      metaUrl === pathToFileURL(fs.realpathSync(process.argv[1])).href ||
+      metaUrl === pathToFileURL(path.resolve(process.argv[1])).href
+    );
+  } catch {
+    return metaUrl === pathToFileURL(path.resolve(process.argv[1])).href;
   }
-});
+}
+
+if (isDirectEntry(import.meta.url)) {
+  runCli().catch((err) => {
+    console.error(
+      `[circle-to-fix] ${err instanceof Error ? err.message : String(err)}`
+    );
+    process.exit(1);
+  });
+}

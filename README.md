@@ -16,8 +16,8 @@ Works out of the box with **Expo / React Native Web** (conditional package expor
 
 - **`WebFeedbackOverlay`** — Dev-only Shift-to-circle freehand SVG overlay that renders an annotated PNG via `modern-screenshot`, samples DOM elements under your circle (React component name & source file:line, CSS selector, computed styles, nearby spacing gaps, `:root` CSS variables, `role`, `aria-label`, `data-testid`, text, bounding rects), POSTs to the local receiver, and copies a ready-to-paste agent prompt to your clipboard.
 - **`WebDeviceFrame`** — Optional desktop phone/tablet device frame (Full, Phone, Tablet) with portrait/landscape rotation and automatic shortcut forwarding into the framed iframe.
-- **`circle-to-fix` CLI (`scripts/feedback-server.mjs`)** — Zero-dependency Node HTTP server on `127.0.0.1:4545` that writes numbered PNG + JSON pairs, `latest.json`, and `index.json` into `.feedback/`, forwards captures directly to a **T3 Code** thread via `--t3-thread`, or triggers any custom script via `--on-capture`.
-- **`circle-to-fix-dev` CLI (`scripts/dev-web-feedback.mjs`)** — Optional launcher that runs the feedback receiver alongside your dev server (`npx expo start --web` by default, or any custom command after `--`) and forwards receiver flags cleanly.
+- **`circle-to-fix` CLI (`scripts/feedback-server.mjs`)** — Zero-dependency Node HTTP server (auto-selects a free port starting from `127.0.0.1:4545`) that writes numbered PNG + JSON pairs, `latest.json`, and `index.json` into `.feedback/`, forwards captures directly to a **T3 Code** thread via `--t3-thread`, or triggers any custom script via `--on-capture`.
+- **`circle-to-fix-dev` CLI (`scripts/dev-web-feedback.mjs`)** — Optional launcher that runs the feedback receiver alongside your dev server (`npx expo start --web` by default, or any custom command after `--`), auto-selects a free port, injects the receiver's endpoint + per-project token into your dev server's environment, and forwards receiver flags cleanly.
 
 ---
 
@@ -52,12 +52,12 @@ export default function App() {
 }
 ```
 
-`circle-to-fix-dev` sets that env var automatically from `.feedback/.token` (Next.js / Expo users: use `process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_TOKEN` / `process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN`).
+`circle-to-fix-dev` injects both the endpoint (`*_CIRCLE_TO_FIX_ENDPOINT`) and the per-project token (`*_CIRCLE_TO_FIX_TOKEN`, persisted in `.feedback/.token`) automatically — `<WebFeedbackOverlay />` reads them via `import.meta.env.VITE_*` or `process.env.{NEXT_PUBLIC,EXPO_PUBLIC,REACT_APP}_*` with zero manual config.
 
 ### 3. Start the receiver & circle something
 
 ```bash
-# Recommended: start your dev server + receiver with T3 Code handoff (token auto-injected):
+# Recommended: start your dev server + receiver with T3 Code handoff (endpoint & token auto-injected):
 npx circle-to-fix-dev --t3-thread <threadId> -- npm run dev
 
 # Or run the receiver standalone alongside an already-running dev server
@@ -72,6 +72,17 @@ In your browser:
 1. Hold **Shift** and drag to circle what needs changing (draw multiple strokes if needed).
 2. Type a short note in the floating bar and press **Enter** (`Esc` cancels, **Undo** removes the last stroke).
 3. Your annotated PNG and JSON metadata are saved to `.feedback/` and sent straight to your T3 Code thread (or copied to your clipboard).
+
+---
+
+## Running Multiple Projects Side by Side
+
+Run `dev:feedback` (`npx circle-to-fix-dev -- npm run dev`) in as many projects as you like at the same time — no port conflicts or manual config needed:
+
+- **Automatic port selection:** When neither `--port` nor `FEEDBACK_PORT` is explicitly set, each receiver probes upward from `4545` and binds the first free port (e.g. `Listening on http://127.0.0.1:4546 (auto-selected: 4545 in use)`).
+- **Automatic endpoint + token injection:** `circle-to-fix-dev` exports `VITE_CIRCLE_TO_FIX_ENDPOINT`, `NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT`, `EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT`, and `REACT_APP_CIRCLE_TO_FIX_ENDPOINT` alongside the per-project `.feedback/.token` vars into that project's dev server without overwriting any variable you already set.
+- **Isolated per-project state:** Each project keeps its own `.feedback/` directory and `.feedback/.token`, so overlays only post to their own project's receiver.
+- **Explicit overrides still supported:** Passing `--port <n>` / `FEEDBACK_PORT=<n>` pins the receiver to that exact port, and passing `<WebFeedbackOverlay endpoint="..." />` always takes precedence over the env vars.
 
 ---
 
@@ -132,7 +143,7 @@ The command receives these environment variables:
 
 | Prop | Type | Default | Description |
 | --- | --- | --- | --- |
-| `endpoint` | `string` | `'http://127.0.0.1:4545/feedback'` | Local HTTP receiver URL. |
+| `endpoint` | `string` | Auto via `circle-to-fix-dev` env (`VITE_/NEXT_PUBLIC_/EXPO_PUBLIC_/REACT_APP_CIRCLE_TO_FIX_ENDPOINT`), falling back to `'http://127.0.0.1:4545/feedback'` | Local HTTP receiver URL. Explicit `endpoint` prop always wins over env vars. |
 | `token` | `string` | Auto via `circle-to-fix-dev` env (`VITE_/NEXT_PUBLIC_/EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN`) | Auth token sent as `X-Feedback-Token`. By default, the receiver persists a per-project token in `.feedback/.token` and requires it on all endpoints. `circle-to-fix-dev` passes this token to your dev server automatically; when running `circle-to-fix` standalone, pass `token={import.meta.env.VITE_CIRCLE_TO_FIX_TOKEN}` (or copy the token printed on startup, or pass `--no-token`). |
 | `shortcutKey` | `'Shift' \| 'Alt'` | `'Shift'` | Modifier key held while drawing circles. |
 | `getAppState` | `() => Record<string, unknown>` | `undefined` | Optional callback returning custom app state to store in `appState`. |
@@ -159,7 +170,7 @@ Both `circle-to-fix` and `circle-to-fix-dev` (for flags placed before `--`) acce
 | `--t3-thread <threadId>` | `FEEDBACK_T3_THREAD` | — | Forward each capture to a T3 Code thread via `t3 thread send`. |
 | `--t3-bin <path>` | `FEEDBACK_T3_BIN` | `t3` | Custom path to the `t3` executable. |
 | `--on-capture <command>` | `FEEDBACK_ON_CAPTURE` | — | Shell command to run asynchronously after each capture. |
-| `--port <port>` | `FEEDBACK_PORT` | `4545` | Port for the local feedback receiver to listen on (match `endpoint` if changed). |
+| `--port <port>` | `FEEDBACK_PORT` | Auto from `4545` | Port for the local feedback receiver to listen on. When omitted, probes upward from `4545` and picks the first free port; when explicitly set, binds that port or exits with `EADDRINUSE`. |
 | `--host <host>` | `FEEDBACK_HOST` | `127.0.0.1` | Interface to bind (use `0.0.0.0` when testing from a phone on your LAN). |
 | `--token <token>` | `FEEDBACK_TOKEN` | Persisted `.feedback/.token` | Require `X-Feedback-Token` / `?token=` on all endpoints (`/feedback`, `/latest`, `/health`). |
 | `--no-token` | — | `false` | Disable token authentication (not recommended when `--t3-thread` is active). |
@@ -172,7 +183,7 @@ Both `circle-to-fix` and `circle-to-fix-dev` (for flags placed before `--`) acce
 
 ## Troubleshooting
 
-- **Port 4545 already in use (`EADDRINUSE`):** Start the receiver on another port (`npx circle-to-fix --port 4546`) and pass `endpoint="http://127.0.0.1:4546/feedback"` to `<WebFeedbackOverlay />`.
+- **Port already in use (`EADDRINUSE`):** When neither `--port` nor `FEEDBACK_PORT` is set, both `circle-to-fix` and `circle-to-fix-dev` automatically pick the next free port starting from `4545` (and `circle-to-fix-dev` injects the chosen endpoint into your dev server). You will only see `EADDRINUSE` if you explicitly pinned a busy port via `--port` or `FEEDBACK_PORT` — omit the flag to auto-select a free port, or pass another port (e.g. `npx circle-to-fix --port 4546` and `endpoint="http://127.0.0.1:4546/feedback"` when running standalone).
 - **401 Missing or invalid feedback token:** By default the receiver persists a per-project token in `.feedback/.token` and prints it on startup so unrelated local pages cannot inject captures or read `/latest`. Use `npx circle-to-fix-dev -- npm run dev` to inject the token into your dev server automatically, pass `<WebFeedbackOverlay token={import.meta.env.VITE_CIRCLE_TO_FIX_TOKEN} />` (or literal `token="..."`), or start with `--no-token`.
 - **Testing from a phone on your LAN:** Start the receiver with `--host 0.0.0.0` and set `endpoint="http://<your-lan-ip>:4545/feedback"` on `<WebFeedbackOverlay />`. RFC1918 LAN origins (`10.x`, `172.16-31.x`, `192.168.x`) are allowed by default; for custom domains use `--allow-origin https://my-app.local`.
 - **`t3` CLI not found:** Ensure `t3` is on your `PATH` (including `t3.cmd` on Windows) or pass `--t3-bin <path-to-t3>`.

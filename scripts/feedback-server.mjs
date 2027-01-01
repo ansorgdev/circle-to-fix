@@ -3,9 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+export const DEFAULT_PORT = 4545;
+const MAX_PORT_SCAN = 100;
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_NOTE_LENGTH = 4000;
 const MAX_URL_LENGTH = 2048;
@@ -21,7 +24,7 @@ function printHelp() {
 Local HTTP receiver for circle-to-fix annotations.
 
 Options:
-  --port <port>           Port to listen on (default: 4545, env: FEEDBACK_PORT)
+  --port <port>           Port to listen on (default: auto from 4545, env: FEEDBACK_PORT)
   --host <host>           Host/interface to bind (default: 127.0.0.1, env: FEEDBACK_HOST)
   --dir <dir>             Output directory (default: ./.feedback, env: FEEDBACK_DIR)
   --token <token>         Require X-Feedback-Token header / ?token= query param
@@ -48,8 +51,12 @@ export function parseArgs(argv, env = process.env) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const envPort =
+    typeof env.FEEDBACK_PORT === 'string' ? env.FEEDBACK_PORT.trim() : '';
+
   const opts = {
-    port: env.FEEDBACK_PORT || '4545',
+    port: envPort || String(DEFAULT_PORT),
+    portExplicit: Boolean(envPort),
     host: env.FEEDBACK_HOST || '127.0.0.1',
     dir: env.FEEDBACK_DIR || '',
     token: env.FEEDBACK_TOKEN || '',
@@ -87,6 +94,7 @@ export function parseArgs(argv, env = process.env) {
     switch (flag) {
       case '--port':
         opts.port = nextValue();
+        opts.portExplicit = true;
         break;
       case '--host':
         opts.host = nextValue();
@@ -343,6 +351,64 @@ export function isLoopbackHost(host) {
     normalized === '::1' ||
     normalized === '[::1]'
   );
+}
+
+function formatHostForUrl(host) {
+  const normalized = String(host || '').trim() || '127.0.0.1';
+  if (normalized.includes(':') && !normalized.startsWith('[')) {
+    return `[${normalized}]`;
+  }
+  return normalized;
+}
+
+export function buildFeedbackEndpoint(host, port) {
+  const normalized = String(host || '').trim();
+  const lower = normalized.toLowerCase();
+  if (
+    !normalized ||
+    isLoopbackHost(normalized) ||
+    lower === '0.0.0.0' ||
+    lower === '::' ||
+    lower === '[::]'
+  ) {
+    return `http://127.0.0.1:${port}/feedback`;
+  }
+  return `http://${formatHostForUrl(normalized)}:${port}/feedback`;
+}
+
+export function isPortAvailable(port, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', (err) => {
+      if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        resolve(false);
+        return;
+      }
+      reject(err);
+    });
+    probe.listen({ port, host, exclusive: true }, () => {
+      probe.close(() => resolve(true));
+    });
+  });
+}
+
+export async function findAvailablePort({
+  startPort = DEFAULT_PORT,
+  host = '127.0.0.1',
+  maxAttempts = MAX_PORT_SCAN,
+} = {}) {
+  const endPort = Math.min(65535, startPort + maxAttempts - 1);
+  for (let port = startPort; port <= endPort; port++) {
+    if (await isPortAvailable(port, host)) {
+      return port;
+    }
+  }
+  const err = new Error(
+    `No available port found on ${host} in range ${startPort}-${endPort}`
+  );
+  err.code = 'EADDRINUSE';
+  throw err;
 }
 
 export function getGitHead(cwd) {
@@ -1350,7 +1416,23 @@ export function createFeedbackServer({
   return server;
 }
 
-function runCli() {
+function listenOnPort(server, port, host) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen({ port, host, exclusive: true });
+  });
+}
+
+async function runCli() {
   let cli;
   try {
     cli = parseArgs(process.argv.slice(2));
@@ -1367,8 +1449,12 @@ function runCli() {
     process.exit(0);
   }
 
-  const port = Number(cli.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  const requestedPort = Number(cli.port);
+  if (
+    !Number.isInteger(requestedPort) ||
+    requestedPort < 1 ||
+    requestedPort > 65535
+  ) {
     console.error(`[circle-to-fix] Invalid port: ${cli.port}`);
     process.exit(1);
   }
@@ -1404,45 +1490,122 @@ function runCli() {
     onCapture,
   });
 
-  server.on('error', (err) => {
+  let boundPort = requestedPort;
+  let autoSelectedFrom = null;
+
+  try {
+    if (cli.portExplicit) {
+      await listenOnPort(server, requestedPort, cli.host);
+    } else {
+      const maxPort = Math.min(65535, requestedPort + MAX_PORT_SCAN - 1);
+      let candidate = requestedPort;
+      let bound = false;
+      while (candidate <= maxPort) {
+        const available = await findAvailablePort({
+          startPort: candidate,
+          host: cli.host,
+          maxAttempts: maxPort - candidate + 1,
+        });
+        try {
+          await listenOnPort(server, available, cli.host);
+          boundPort = available;
+          if (boundPort !== requestedPort) {
+            autoSelectedFrom = requestedPort;
+          }
+          bound = true;
+          break;
+        } catch (err) {
+          if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+            candidate = available + 1;
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!bound) {
+        const err = new Error(
+          `No available port found on ${cli.host} in range ${requestedPort}-${maxPort}`
+        );
+        err.code = 'EADDRINUSE';
+        throw err;
+      }
+    }
+  } catch (err) {
     if (err && err.code === 'EADDRINUSE') {
-      console.error(
-        `[circle-to-fix] Port ${port} is already in use.\n` +
-          `  Start on another port: npx circle-to-fix --port ${port + 1}\n` +
-          `  And point your overlay at: endpoint="http://${cli.host}:${port + 1}/feedback"`
-      );
+      if (cli.portExplicit) {
+        const nextPort = requestedPort < 65535 ? requestedPort + 1 : requestedPort;
+        console.error(
+          `[circle-to-fix] Port ${requestedPort} is already in use.\n` +
+            `  Start on another port: npx circle-to-fix --port ${nextPort}\n` +
+            `  And point your overlay at: endpoint="${buildFeedbackEndpoint(cli.host, nextPort)}"`
+        );
+      } else {
+        console.error(`[circle-to-fix] ${err.message}`);
+      }
       process.exit(1);
     }
     console.error(
       `[circle-to-fix] Server error: ${err instanceof Error ? err.message : String(err)}`
     );
     process.exit(1);
+  }
+
+  server.on('error', (err) => {
+    console.error(
+      `[circle-to-fix] Server error: ${err instanceof Error ? err.message : String(err)}`
+    );
+    process.exit(1);
   });
 
-  server.listen(port, cli.host, () => {
-    const extras = [];
-    if (t3Thread) extras.push(`T3 thread: ${t3Thread}`);
-    if (onCapture) extras.push(`on-capture hook enabled`);
-    if (cli.allowOrigins.length > 0) {
-      extras.push(`extra origins: ${cli.allowOrigins.join(', ')}`);
-    }
-    const suffix = extras.length > 0 ? ` [${extras.join(', ')}]` : '';
+  const urlHost = formatHostForUrl(cli.host);
+  const autoNote =
+    autoSelectedFrom !== null
+      ? ` (auto-selected: ${autoSelectedFrom} in use)`
+      : '';
+  const extras = [];
+  if (t3Thread) extras.push(`T3 thread: ${t3Thread}`);
+  if (onCapture) extras.push(`on-capture hook enabled`);
+  if (cli.allowOrigins.length > 0) {
+    extras.push(`extra origins: ${cli.allowOrigins.join(', ')}`);
+  }
+  const suffix = extras.length > 0 ? ` [${extras.join(', ')}]` : '';
+  console.log(
+    `[circle-to-fix] Listening on http://${urlHost}:${boundPort}${autoNote} (saving to ${feedbackDir})${suffix}`
+  );
+  if (token) {
     console.log(
-      `[circle-to-fix] Listening on http://${cli.host}:${port} (saving to ${feedbackDir})${suffix}`
+      `[circle-to-fix] Session token: ${token}\n` +
+        `  Pass token="${token}" to <WebFeedbackOverlay /> (or restart with --no-token for local-only dev).`
     );
-    if (token) {
-      console.log(
-        `[circle-to-fix] Session token: ${token}\n` +
-          `  Pass token="${token}" to <WebFeedbackOverlay /> (or restart with --no-token for local-only dev).`
-      );
-    }
-  });
+  }
+
+  if (typeof process.send === 'function') {
+    process.send({
+      type: 'listening',
+      host: cli.host,
+      port: boundPort,
+      autoSelectedFrom,
+    });
+  }
 }
 
-const isDirectExecution =
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+function isDirectEntry(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      metaUrl === pathToFileURL(fs.realpathSync(process.argv[1])).href ||
+      metaUrl === pathToFileURL(path.resolve(process.argv[1])).href
+    );
+  } catch {
+    return metaUrl === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
 
-if (isDirectExecution) {
-  runCli();
+if (isDirectEntry(import.meta.url)) {
+  runCli().catch((err) => {
+    console.error(
+      `[circle-to-fix] ${err instanceof Error ? err.message : String(err)}`
+    );
+    process.exit(1);
+  });
 }

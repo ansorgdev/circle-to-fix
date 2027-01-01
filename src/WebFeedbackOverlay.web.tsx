@@ -37,6 +37,37 @@ type Stroke = Point[];
 
 const DEFAULT_FEEDBACK_ENDPOINT = 'http://127.0.0.1:4545/feedback';
 
+function readEnvEndpoint(): string | undefined {
+  try {
+    if (
+      typeof import.meta !== 'undefined' &&
+      typeof import.meta.env !== 'undefined'
+    ) {
+      const viteEndpoint = import.meta.env.VITE_CIRCLE_TO_FIX_ENDPOINT;
+      if (typeof viteEndpoint === 'string' && viteEndpoint.trim()) {
+        return viteEndpoint.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof process !== 'undefined' && typeof process.env !== 'undefined') {
+      const candidate =
+        process.env.NEXT_PUBLIC_CIRCLE_TO_FIX_ENDPOINT ||
+        process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT ||
+        process.env.REACT_APP_CIRCLE_TO_FIX_ENDPOINT ||
+        process.env.VITE_CIRCLE_TO_FIX_ENDPOINT;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
 function readEnvToken(): string | undefined {
   try {
     if (
@@ -336,7 +367,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 export function WebFeedbackOverlay({
-  endpoint = DEFAULT_FEEDBACK_ENDPOINT,
+  endpoint,
   token,
   shortcutKey = 'Shift',
   getAppState,
@@ -520,6 +551,8 @@ export function WebFeedbackOverlay({
   const handleSave = useCallback(async () => {
     if (strokes.length === 0 || saving) return;
     setSaving(true);
+    const resolvedEndpoint =
+      endpoint ?? readEnvEndpoint() ?? DEFAULT_FEEDBACK_ENDPOINT;
     try {
       const bounds = computeBounds(strokes);
       const elementsUnderCircle = bounds ? collectElementsInBounds(bounds) : [];
@@ -588,7 +621,7 @@ export function WebFeedbackOverlay({
         headers['X-Feedback-Token'] = resolvedToken;
       }
 
-      const resp = await fetch(endpoint, {
+      const resp = await fetch(resolvedEndpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
@@ -664,12 +697,12 @@ export function WebFeedbackOverlay({
         const isLocalPage =
           pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost === '::1';
         const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
-          endpoint
+          resolvedEndpoint
         );
         if (!isLocalPage && isLocalEndpoint) {
           showToast(
             'err',
-            `Cannot reach ${endpoint} from ${pageHost} — pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+            `Cannot reach ${resolvedEndpoint} from ${pageHost} — pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
           );
         } else {
           showToast(
