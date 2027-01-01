@@ -34,5 +34,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check OIDC environment
+        run: |
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL set: $([ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ] && echo yes || echo no)"
+          echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN set: $([ -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ] && echo yes || echo no)"
+          echo "npm: $(npm --version), registry: $(npm config get registry)"
+          ls -la ~/.npmrc 2>/dev/null || echo "no ~/.npmrc"
+
       - name: Publish to npm
         run: npm publish --provenance --access public
