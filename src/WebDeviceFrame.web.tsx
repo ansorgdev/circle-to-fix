@@ -4,7 +4,7 @@ import {
   DEVICE_FRAME_CLEAR_MESSAGE_TYPE,
   DEVICE_FRAME_RADIUS_MESSAGE_TYPE,
   DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE,
-  WebDeviceFrameProps,
+  type WebDeviceFrameProps,
   isDevEnvironment,
 } from './types';
 
@@ -33,6 +33,26 @@ const PRESETS: DevicePreset[] = [
 const DEFAULT_STORAGE_KEY = '@circle_to_fix_device_frame_v1';
 const MORPH_DURATION_MS = 360;
 const ENTER_LOAD_FALLBACK_MS = 220;
+const IFRAME_BLOCKED_TIMEOUT_MS = 3000;
+
+type IframeAccessState = 'accessible' | 'blank' | 'blocked';
+
+function inspectIframeAccess(
+  iframe: HTMLIFrameElement | null
+): IframeAccessState {
+  if (!iframe || typeof window === 'undefined') return 'blank';
+  try {
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    if (!doc || !win) return 'blocked';
+    const href = win.location.href;
+    if (!href || href === 'about:blank') return 'blank';
+    if (win.location.origin !== window.location.origin) return 'blocked';
+    return 'accessible';
+  } catch {
+    return 'blocked';
+  }
+}
 
 function buildDeviceIframeUrl(href?: string): string {
   if (typeof window === 'undefined') return '';
@@ -119,11 +139,11 @@ function DeviceOrientationIcon({
       style={{
         display: 'block',
         flexShrink: 0,
-        transform: landscape ? 'rotate(-90deg)' : 'rotate(0deg)',
+        transform: landscape ? 'rotate(90deg)' : 'rotate(0deg)',
         transformOrigin: 'center',
         transition: reducedMotion
           ? 'none'
-          : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+          : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
       }}
     >
       <rect
@@ -177,6 +197,8 @@ export function WebDeviceFrame({
       : { w: window.innerWidth, h: window.innerHeight }
   );
   const [iframeLoaded, setIframeLoaded] = useState(false);
+  const [iframeBlocked, setIframeBlocked] = useState(false);
+  const [snapGeometry, setSnapGeometry] = useState(false);
   const [iframeUrl, setIframeUrl] = useState(() =>
     frameState.presetId === 'full' ? '' : buildDeviceIframeUrl()
   );
@@ -186,6 +208,29 @@ export function WebDeviceFrame({
   const raf1Ref = useRef<number | null>(null);
   const raf2Ref = useRef<number | null>(null);
   const timeoutRef = useRef<number | null>(null);
+  const snapRaf1Ref = useRef<number | null>(null);
+  const snapRaf2Ref = useRef<number | null>(null);
+  const iframeBlockTimerRef = useRef<number | null>(null);
+
+  const clearSnapTimers = () => {
+    if (typeof window === 'undefined') return;
+    if (snapRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(snapRaf1Ref.current);
+      snapRaf1Ref.current = null;
+    }
+    if (snapRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(snapRaf2Ref.current);
+      snapRaf2Ref.current = null;
+    }
+  };
+
+  const clearIframeBlockTimer = () => {
+    if (typeof window === 'undefined') return;
+    if (iframeBlockTimerRef.current !== null) {
+      window.clearTimeout(iframeBlockTimerRef.current);
+      iframeBlockTimerRef.current = null;
+    }
+  };
 
   const clearTransitionTimers = () => {
     if (typeof window === 'undefined') return;
@@ -294,10 +339,41 @@ export function WebDeviceFrame({
   useEffect(
     () => () => {
       clearTransitionTimers();
+      clearSnapTimers();
+      clearIframeBlockTimer();
       detachIframeNavListeners();
     },
     [detachIframeNavListeners]
   );
+
+  // Detect iframes blocked by X-Frame-Options: DENY / CSP frame-ancestors
+  useEffect(() => {
+    clearIframeBlockTimer();
+    if (
+      !enabled ||
+      insideIframe ||
+      !iframeUrl ||
+      stagePhase === 'hidden' ||
+      iframeLoaded ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+    iframeBlockTimerRef.current = window.setTimeout(() => {
+      iframeBlockTimerRef.current = null;
+      const access = inspectIframeAccess(iframeRef.current);
+      if (access === 'accessible') {
+        setIframeBlocked(false);
+        setIframeLoaded(true);
+      } else {
+        setIframeBlocked(true);
+      }
+    }, IFRAME_BLOCKED_TIMEOUT_MS);
+
+    return () => {
+      clearIframeBlockTimer();
+    };
+  }, [enabled, iframeLoaded, iframeUrl, insideIframe, stagePhase]);
 
   useEffect(() => {
     if (!enabled || insideIframe || typeof window === 'undefined') return;
@@ -421,9 +497,13 @@ export function WebDeviceFrame({
     if (nextPresetId === frameState.presetId) return;
     clearOverlayAnnotations();
     clearTransitionTimers();
+    clearSnapTimers();
+    setSnapGeometry(false);
     const reduced = prefersReducedMotion();
 
     if (nextPresetId === 'full') {
+      clearIframeBlockTimer();
+      setIframeBlocked(false);
       syncOuterUrlFromIframe();
       const shouldNotifyRouter = iframeNavigatedRef.current;
       iframeNavigatedRef.current = false;
@@ -468,6 +548,7 @@ export function WebDeviceFrame({
         iframeNavigatedRef.current = false;
         const nextUrl = buildDeviceIframeUrl();
         setIframeLoaded(false);
+        setIframeBlocked(false);
         setIframeUrl(nextUrl);
         if (reduced) {
           updateStagePhase('framed');
@@ -500,6 +581,25 @@ export function WebDeviceFrame({
           setShowChildren(false);
         }, MORPH_DURATION_MS + 40);
       }
+    }
+  };
+
+  const toggleOrientation = () => {
+    clearOverlayAnnotations();
+    clearSnapTimers();
+    setSnapGeometry(true);
+    setFrameState((prev) => ({
+      ...prev,
+      landscape: !prev.landscape,
+    }));
+    if (typeof window !== 'undefined') {
+      snapRaf1Ref.current = window.requestAnimationFrame(() => {
+        snapRaf1Ref.current = null;
+        snapRaf2Ref.current = window.requestAnimationFrame(() => {
+          snapRaf2Ref.current = null;
+          setSnapGeometry(false);
+        });
+      });
     }
   };
 
@@ -567,12 +667,9 @@ export function WebDeviceFrame({
     : Math.round((topSpace - bottomBarSpace) / 2);
   const animateMorph =
     !reducedMotion &&
+    !snapGeometry &&
     stagePhase !== 'loading-enter' &&
     stagePhase !== 'ready-enter';
-  const isStageTransitioning =
-    stagePhase === 'loading-enter' ||
-    stagePhase === 'ready-enter' ||
-    stagePhase === 'exiting';
   const morphDuration = `${MORPH_DURATION_MS}ms`;
 
   // Responsive bottom selector sizing
@@ -663,13 +760,28 @@ export function WebDeviceFrame({
                 ref={iframeRef}
                 src={iframeUrl}
                 onLoad={() => {
+                  const access = inspectIframeAccess(iframeRef.current);
+                  if (access === 'blocked') {
+                    clearIframeBlockTimer();
+                    setIframeBlocked(true);
+                    setIframeLoaded(false);
+                    triggerEnterMorph();
+                    return;
+                  }
+                  if (access === 'blank') {
+                    return;
+                  }
+                  clearIframeBlockTimer();
+                  setIframeBlocked(false);
                   syncOuterUrlFromIframe();
                   attachIframeNavListeners();
                   postFrameRadius(isFullGeometry ? 0 : framedPreset.radius);
                   setIframeLoaded(true);
                   triggerEnterMorph();
                 }}
-                title={`Device preview (${framedPreset.label})`}
+                title={`Device preview (${framedPreset.label}, ${
+                  frameState.landscape ? 'Landscape' : 'Portrait'
+                })`}
                 style={{
                   width: morphW,
                   height: morphH,
@@ -677,13 +789,83 @@ export function WebDeviceFrame({
                   borderRadius: morphInnerRadius,
                   backgroundColor: '#070709',
                   display: 'block',
-                  opacity:
-                    iframeLoaded || stagePhase !== 'framed' ? 1 : 0,
+                  opacity: iframeBlocked
+                    ? 0
+                    : iframeLoaded || stagePhase !== 'framed'
+                      ? 1
+                      : 0,
                   transition: animateMorph
                     ? `width ${morphDuration} ${smooth}, height ${morphDuration} ${smooth}, border-radius ${morphDuration} ${smooth}, opacity 180ms ease`
                     : 'none',
                 }}
               />
+            ) : null}
+
+            {iframeBlocked && !isFullGeometry ? (
+              <div
+                role="status"
+                style={{
+                  position: 'absolute',
+                  top: morphPad,
+                  left: morphPad,
+                  width: morphW,
+                  height: morphH,
+                  borderRadius: morphInnerRadius,
+                  backgroundColor: '#0E0E12',
+                  color: '#E4E4E7',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  textAlign: 'center',
+                  padding: 28,
+                  gap: 12,
+                  boxSizing: 'border-box',
+                  zIndex: 2,
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 15,
+                    fontWeight: 600,
+                    color: '#FAFAFA',
+                    lineHeight: 1.35,
+                  }}
+                >
+                  This page can&apos;t be framed
+                </div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    color: '#A1A1AA',
+                    lineHeight: 1.5,
+                    maxWidth: 300,
+                  }}
+                >
+                  <code>X-Frame-Options</code> / CSP{' '}
+                  <code>frame-ancestors</code> is blocking same-origin iframes.
+                  Allow same-origin framing (e.g.{' '}
+                  <code>X-Frame-Options: SAMEORIGIN</code>) to use device
+                  presets.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => selectPreset('full')}
+                  style={{
+                    marginTop: 4,
+                    backgroundColor: '#FFFFFF',
+                    color: '#09090B',
+                    border: 'none',
+                    borderRadius: 999,
+                    padding: '7px 14px',
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Switch to Full
+                </button>
+              </div>
             ) : null}
           </div>
         </div>
@@ -735,10 +917,9 @@ export function WebDeviceFrame({
           })}
         </div>
 
-        {/* Framed controls: anchored beside the centered pill on wide screens so preset buttons never shift */}
-        {useAnchoredAccessory || isFramed ? (
+        {/* Framed controls: only rendered while a framed device preset is active */}
+        {isFramed ? (
           <div
-            aria-hidden={!isFramed}
             style={{
               ...pillSurfaceStyle,
               ...(useAnchoredAccessory
@@ -746,15 +927,7 @@ export function WebDeviceFrame({
                     position: 'absolute',
                     left: 'calc(100% + 8px)',
                     top: '50%',
-                    transform: `translate3d(${isFramed ? '0px' : '-8px'}, -50%, 0) scale(${isFramed ? 1 : 0.96})`,
-                    opacity: isFramed ? 1 : 0,
-                    pointerEvents: isFramed ? 'auto' : 'none',
-                    willChange: isStageTransitioning
-                      ? 'transform, opacity'
-                      : 'auto',
-                    transition: reducedMotion
-                      ? 'none'
-                      : `transform 240ms ${smooth}, opacity 200ms ease`,
+                    transform: 'translate3d(0px, -50%, 0)',
                   }
                 : {
                     flexShrink: 0,
@@ -763,14 +936,7 @@ export function WebDeviceFrame({
           >
             <button
               type="button"
-              tabIndex={isFramed ? 0 : -1}
-              onClick={() => {
-                clearOverlayAnnotations();
-                setFrameState((prev) => ({
-                  ...prev,
-                  landscape: !prev.landscape,
-                }));
-              }}
+              onClick={toggleOrientation}
               title={
                 frameState.landscape
                   ? 'Switch to portrait'

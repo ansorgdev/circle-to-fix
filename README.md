@@ -184,6 +184,7 @@ Both `circle-to-fix` and `circle-to-fix-dev` (for flags placed before `--`) acce
 
 - Screenshots are captured client-side using [`modern-screenshot`](https://github.com/qq15725/modern-screenshot) so there is zero browser permission prompt. Cross-origin images without CORS headers, cross-origin iframes, or WebGL `<canvas>` elements without `preserveDrawingBuffer: true` may render blank in the PNG.
 - If screenshot capture fails on a page, **Circle to Fix** falls back gracefully and still saves your note, circle bounds, DOM elements, and `appState` to `.feedback/` (with `captureError` recorded in the JSON).
+- `WebDeviceFrame` previews your app inside a same-origin `<iframe>`. Apps or hosts that send `X-Frame-Options: DENY` or `Content-Security-Policy: frame-ancestors 'none'` will prevent the device frame from loading; allow same-origin framing (e.g. `X-Frame-Options: SAMEORIGIN` or `frame-ancestors 'self'`) to use Phone/Tablet presets.
 
 ---
 
