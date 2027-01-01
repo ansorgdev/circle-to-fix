@@ -8,6 +8,15 @@ import React, {
 } from 'react';
 import { domToPng } from 'modern-screenshot';
 import {
+  applyHorizontalAlignmentFix,
+  applyPinnedCloneLayout,
+  applyRootCaptureLayout,
+  computeHorizontalAlignmentFix,
+  computeRootCaptureLayout,
+  HorizontalAlignmentFix,
+  resolvePageBackgroundColor,
+} from './captureLayout';
+import {
   buildAgentPromptText,
   collectDesignContext,
   collectElementsInBounds,
@@ -161,7 +170,20 @@ interface PinnedCloneEntry {
   zIndex: string;
 }
 
+interface AlignmentCloneEntry {
+  el: HTMLElement;
+  fix: HorizontalAlignmentFix;
+}
+
+interface CachedParentLayoutInfo {
+  rect: DOMRect;
+  cs: CSSStyleDeclaration;
+  inFlowChildCount?: number;
+  hasFloatedChild?: boolean;
+}
+
 const PIN_ATTR = 'data-c2f-pin';
+const ALIGN_ATTR = 'data-c2f-align';
 
 async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
   const vw = window.innerWidth;
@@ -170,50 +192,172 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
   const scrollY = window.scrollY || document.documentElement.scrollTop || 0;
   const scale = Math.min(window.devicePixelRatio || 1, 2);
 
-  // When scrolled, translating the cloned <body> shifts `position: fixed` and stuck
+  const bodyRect = document.body.getBoundingClientRect();
+  const bodyCs = window.getComputedStyle(document.body);
+  const htmlCs = window.getComputedStyle(document.documentElement);
+  const bodyBorder = {
+    top: parseFloat(bodyCs.borderTopWidth) || 0,
+    left: parseFloat(bodyCs.borderLeftWidth) || 0,
+  };
+  const rootLayout = computeRootCaptureLayout({
+    bodyRect,
+    viewport: { width: vw, height: vh },
+    scroll: { x: scrollX, y: scrollY },
+    bodyStyle: bodyCs,
+  });
+  const backgroundColor = resolvePageBackgroundColor(
+    htmlCs.backgroundColor,
+    bodyCs.backgroundColor
+  );
+
+  // 1. When scrolled, translating the cloned <body> shifts `position: fixed` and stuck
   // `position: sticky` elements out of the viewport. Pin them back to their live
   // viewport coordinates inside the cloned tree.
+  // 2. Preserve live horizontal offsets for centered / auto-margin children (e.g.
+  // flex-column `<main class="mx-auto w-full max-w-[1200px] flex-1">`) so
+  // `modern-screenshot` style diffing and SVG `<foreignObject>` layout never push
+  // centered content back to the left edge.
   const pinnedEntries = new Map<string, PinnedCloneEntry>();
-  if (scrollX !== 0 || scrollY !== 0) {
-    const bodyRect = document.body.getBoundingClientRect();
-    const bodyCs = window.getComputedStyle(document.body);
-    const bodyBorder = {
-      top: parseFloat(bodyCs.borderTopWidth) || 0,
-      left: parseFloat(bodyCs.borderLeftWidth) || 0,
-    };
-    let nextPinId = 0;
-    const allElements = document.body.querySelectorAll('*');
-    for (let i = 0; i < allElements.length; i++) {
-      const node = allElements[i];
-      if (!(node instanceof HTMLElement)) continue;
-      if (node.closest('[data-feedback-ignore="true"]')) continue;
-      if (node.parentElement?.closest(`[${PIN_ATTR}]`)) continue;
+  const pinnedElements = new Set<HTMLElement>();
+  const alignmentEntries = new Map<string, AlignmentCloneEntry>();
+  const parentCache = new Map<HTMLElement, CachedParentLayoutInfo>();
+  const isScrolled = scrollX !== 0 || scrollY !== 0;
 
-      const cs = window.getComputedStyle(node);
-      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
-      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+  const getParentInfo = (parent: HTMLElement): CachedParentLayoutInfo => {
+    const cached = parentCache.get(parent);
+    if (cached) return cached;
+    const rect =
+      parent === document.body ? bodyRect : parent.getBoundingClientRect();
+    const cs = parent === document.body ? bodyCs : window.getComputedStyle(parent);
+    const info: CachedParentLayoutInfo = { rect, cs };
+    const display = cs.display;
+    if (display === 'flex' || display === 'inline-flex') {
+      const dir = cs.flexDirection;
+      if (dir === 'row' || dir === 'row-reverse') {
+        let count = 0;
+        for (let j = 0; j < parent.children.length; j++) {
+          const sibling = parent.children[j];
+          if (!(sibling instanceof HTMLElement)) continue;
+          if (sibling.dataset?.feedbackIgnore === 'true') continue;
+          const sibCs = window.getComputedStyle(sibling);
+          if (
+            sibCs.display === 'none' ||
+            sibCs.position === 'absolute' ||
+            sibCs.position === 'fixed'
+          ) {
+            continue;
+          }
+          count += 1;
+          if (count > 1) break;
+        }
+        info.inFlowChildCount = count;
+      }
+    } else if (
+      display === 'block' ||
+      display === 'flow-root' ||
+      display === 'list-item'
+    ) {
+      let hasFloat = false;
+      for (let j = 0; j < parent.children.length; j++) {
+        const sibling = parent.children[j];
+        if (!(sibling instanceof HTMLElement)) continue;
+        if (sibling.dataset?.feedbackIgnore === 'true') continue;
+        const sibCs = window.getComputedStyle(sibling);
+        if (sibCs.float && sibCs.float !== 'none' && sibCs.display !== 'none') {
+          hasFloat = true;
+          break;
+        }
+      }
+      info.hasFloatedChild = hasFloat;
+    }
+    parentCache.set(parent, info);
+    return info;
+  };
 
+  let nextPinId = 0;
+  let nextAlignId = 0;
+  const allElements = document.body.querySelectorAll('*');
+  for (let i = 0; i < allElements.length; i++) {
+    const node = allElements[i];
+    if (!(node instanceof HTMLElement)) continue;
+    if (node.closest('[data-feedback-ignore="true"]')) continue;
+
+    const cs = window.getComputedStyle(node);
+    if (cs.display === 'none') continue;
+
+    let isPinned = false;
+    if (
+      isScrolled &&
+      (cs.position === 'fixed' || cs.position === 'sticky') &&
+      cs.visibility !== 'hidden' &&
+      !node.parentElement?.closest(`[${PIN_ATTR}]`)
+    ) {
       const rect = node.getBoundingClientRect();
       if (
-        rect.width <= 0 ||
-        rect.height <= 0 ||
-        rect.bottom <= 0 ||
-        rect.top >= vh ||
-        rect.right <= 0 ||
-        rect.left >= vw
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.bottom > 0 &&
+        rect.top < vh &&
+        rect.right > 0 &&
+        rect.left < vw
       ) {
-        continue;
+        const pinId = String(++nextPinId);
+        node.setAttribute(PIN_ATTR, pinId);
+        const offset = computePinnedElementOffset(rect, bodyRect, bodyBorder);
+        pinnedEntries.set(pinId, {
+          el: node,
+          position: cs.position,
+          ...offset,
+          zIndex: cs.zIndex,
+        });
+        pinnedElements.add(node);
+        isPinned = true;
       }
+    }
 
-      const pinId = String(++nextPinId);
-      node.setAttribute(PIN_ATTR, pinId);
-      const offset = computePinnedElementOffset(rect, bodyRect, bodyBorder);
-      pinnedEntries.set(pinId, {
-        el: node,
-        position: cs.position,
-        ...offset,
-        zIndex: cs.zIndex,
-      });
+    if (
+      isPinned ||
+      cs.position === 'absolute' ||
+      cs.position === 'fixed' ||
+      cs.display === 'contents' ||
+      cs.display.startsWith('table-') ||
+      (cs.float && cs.float !== 'none') ||
+      (cs.transform && cs.transform !== 'none')
+    ) {
+      continue;
+    }
+
+    const parent = node.parentElement;
+    if (!(parent instanceof HTMLElement)) continue;
+    const parentInfo = getParentInfo(parent);
+    const parentDisplay = parentInfo.cs.display;
+    const isCandidateParent =
+      parentDisplay === 'flex' ||
+      parentDisplay === 'inline-flex' ||
+      parentDisplay === 'grid' ||
+      parentDisplay === 'inline-grid' ||
+      ((parentDisplay === 'block' ||
+        parentDisplay === 'flow-root' ||
+        parentDisplay === 'list-item') &&
+        !cs.display.startsWith('inline') &&
+        !parentInfo.hasFloatedChild);
+    if (!isCandidateParent) continue;
+
+    const elRect = node.getBoundingClientRect();
+    const fix = computeHorizontalAlignmentFix({
+      elRect,
+      parentRect: parentInfo.rect,
+      elStyle: cs,
+      parentStyle: parentInfo.cs,
+      parentScrollLeft: parent.scrollLeft,
+      parentOffsetWidth: parent.offsetWidth,
+      inFlowSiblingCount: parentInfo.inFlowChildCount,
+      parentHasFloatedChild: parentInfo.hasFloatedChild,
+    });
+    if (fix) {
+      const alignId = String(++nextAlignId);
+      node.setAttribute(ALIGN_ATTR, alignId);
+      alignmentEntries.set(alignId, { el: node, fix });
     }
   }
 
@@ -223,51 +367,49 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
       width: vw,
       height: vh,
       scale,
-      ...(scrollX !== 0 || scrollY !== 0
+      ...(backgroundColor ? { backgroundColor } : {}),
+      ...(rootLayout.transform
         ? {
             style: {
-              transform: `translate(${-scrollX}px, ${-scrollY}px)`,
-              transformOrigin: 'top left',
-            },
-            onCloneNode: (clonedRoot) => {
-              if (pinnedEntries.size === 0 || !(clonedRoot instanceof HTMLElement)) {
-                return;
-              }
-              for (const [pinId, entry] of pinnedEntries) {
-                const clonedEl = clonedRoot.querySelector(
-                  `[${PIN_ATTR}="${pinId}"]`
-                );
-                if (!(clonedEl instanceof HTMLElement)) continue;
-                clonedEl.removeAttribute(PIN_ATTR);
-
-                if (entry.position === 'sticky' && clonedEl.parentElement) {
-                  const spacer = document.createElement('div');
-                  spacer.style.width = `${entry.width}px`;
-                  spacer.style.height = `${entry.height}px`;
-                  spacer.style.flexShrink = '0';
-                  spacer.style.visibility = 'hidden';
-                  spacer.style.pointerEvents = 'none';
-                  clonedEl.parentElement.insertBefore(spacer, clonedEl);
-                }
-
-                clonedRoot.appendChild(clonedEl);
-                clonedEl.style.position = 'fixed';
-                clonedEl.style.top = `${entry.top}px`;
-                clonedEl.style.left = `${entry.left}px`;
-                clonedEl.style.right = 'auto';
-                clonedEl.style.bottom = 'auto';
-                clonedEl.style.width = `${entry.width}px`;
-                clonedEl.style.height = `${entry.height}px`;
-                clonedEl.style.boxSizing = 'border-box';
-                clonedEl.style.margin = '0';
-                clonedEl.style.transform = 'none';
-                if (entry.zIndex && entry.zIndex !== 'auto') {
-                  clonedEl.style.zIndex = entry.zIndex;
-                }
-              }
+              transform: rootLayout.transform,
+              transformOrigin: rootLayout.transformOrigin ?? 'top left',
             },
           }
         : {}),
+      onCloneNode: (clonedRoot) => {
+        if (!(clonedRoot instanceof HTMLElement)) {
+          return;
+        }
+        applyRootCaptureLayout(clonedRoot.style, rootLayout);
+
+        for (const [alignId, entry] of alignmentEntries) {
+          const clonedEl = clonedRoot.querySelector(
+            `[${ALIGN_ATTR}="${alignId}"]`
+          );
+          if (!(clonedEl instanceof HTMLElement)) continue;
+          clonedEl.removeAttribute(ALIGN_ATTR);
+          applyHorizontalAlignmentFix(clonedEl.style, entry.fix);
+        }
+
+        for (const [pinId, entry] of pinnedEntries) {
+          const clonedEl = clonedRoot.querySelector(`[${PIN_ATTR}="${pinId}"]`);
+          if (!(clonedEl instanceof HTMLElement)) continue;
+          clonedEl.removeAttribute(PIN_ATTR);
+
+          if (entry.position === 'sticky' && clonedEl.parentElement) {
+            const spacer = document.createElement('div');
+            spacer.style.width = `${entry.width}px`;
+            spacer.style.height = `${entry.height}px`;
+            spacer.style.flexShrink = '0';
+            spacer.style.visibility = 'hidden';
+            spacer.style.pointerEvents = 'none';
+            clonedEl.parentElement.insertBefore(spacer, clonedEl);
+          }
+
+          clonedRoot.appendChild(clonedEl);
+          applyPinnedCloneLayout(clonedEl.style, entry);
+        }
+      },
       filter: (node) => {
         if (node instanceof Element && node.tagName === 'NOSCRIPT') {
           return false;
@@ -282,6 +424,10 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
     for (const entry of pinnedEntries.values()) {
       entry.el.removeAttribute(PIN_ATTR);
     }
+    for (const entry of alignmentEntries.values()) {
+      entry.el.removeAttribute(ALIGN_ATTR);
+    }
+    pinnedElements.clear();
   }
 
   const img = new Image();
