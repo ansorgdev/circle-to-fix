@@ -1,4 +1,10 @@
-import { useCallback, useMemo, useState, type PointerEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type PointerEvent,
+} from 'react';
 import {
   WebDeviceFrame,
   WebFeedbackOverlay,
@@ -22,7 +28,51 @@ export function App() {
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedInstall, setCopiedInstall] = useState(false);
 
+  useEffect(() => {
+    const targets = Array.from(document.querySelectorAll<HTMLElement>('.scroll-reveal'));
+    if (targets.length === 0) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReducedMotion || typeof IntersectionObserver === 'undefined') {
+      targets.forEach((el) => el.classList.add('is-visible'));
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            observer.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.05 }
+    );
+
+    for (const el of targets) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < window.innerHeight) {
+        el.classList.add('is-visible');
+      } else {
+        observer.observe(el);
+      }
+    }
+
+    return () => observer.disconnect();
+  }, []);
+
   const handleSpotlightMove = useCallback((e: PointerEvent<HTMLElement>) => {
+    if (
+      typeof window === 'undefined' ||
+      !window.matchMedia('(hover: hover)').matches ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
     e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
@@ -44,8 +94,9 @@ export function App() {
     // When running locally in dev mode, also forward captures to the local
     // .feedback/ receiver so we can dogfood Circle to Fix on its own demo site!
     if (import.meta.env.DEV) {
+      const feedbackPort = import.meta.env.VITE_FEEDBACK_PORT ?? '4546';
       try {
-        await fetch('http://127.0.0.1:4546/feedback', {
+        await fetch(`http://127.0.0.1:${feedbackPort}/feedback`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -91,14 +142,14 @@ export function App() {
   return (
     <WebDeviceFrame enabled>
       <div className="shell">
-        <div className="page">
-          <nav className="nav">
+        <header className="site-header">
+          <div className="site-header-inner">
             <div className="brand">
-              <span className="brand-dot" />
+              <span className="brand-dot" aria-hidden="true" />
               <span>Circle to Fix</span>
               <span className="nav-badge">MIT · React &amp; Expo Web</span>
             </div>
-            <div className="nav-links">
+            <nav className="nav-links" aria-label="Primary">
               <a
                 className="nav-link-ghost"
                 href="https://ansorg.dev"
@@ -108,17 +159,19 @@ export function App() {
                 ansorg.dev
               </a>
               <a
-                className="nav-link"
+                className="nav-link btn-tactile btn-shimmer"
                 href="https://github.com/ansorgdev/circle-to-fix"
                 target="_blank"
                 rel="noreferrer"
               >
                 GitHub ↗
               </a>
-            </div>
-          </nav>
+            </nav>
+          </div>
+        </header>
 
-          <header className="hero">
+        <main className="site-main">
+          <section className="hero">
             <div className="hero-eyebrow">
               Visual feedback for T3 Code, Claude Code &amp; Cursor
             </div>
@@ -130,7 +183,7 @@ export function App() {
             <div className="hero-actions">
               <button
                 type="button"
-                className="install-pill"
+                className="install-pill btn-tactile btn-shimmer"
                 onClick={() =>
                   void copyText('npm install -D circle-to-fix', setCopiedInstall)
                 }
@@ -143,9 +196,9 @@ export function App() {
                 Hold <kbd>Shift</kbd> + drag anywhere below to try it live
               </div>
             </div>
-          </header>
+          </section>
 
-          <main className="playground-grid">
+          <section className="playground-grid" aria-label="Interactive playground">
             {/* Left: Sample app with intentional UI flaws */}
             <section className="panel" onPointerMove={handleSpotlightMove}>
               <div className="panel-head">
@@ -336,7 +389,7 @@ export function App() {
                       <div className="action-row">
                         {activeCapture.payload.imageDataUrl && (
                           <a
-                            className="btn-small"
+                            className="btn-small btn-tactile"
                             href={activeCapture.payload.imageDataUrl}
                             download={`circle-to-fix-${activeCapture.id}.png`}
                           >
@@ -345,7 +398,7 @@ export function App() {
                         )}
                         <button
                           type="button"
-                          className="btn-small"
+                          className="btn-small btn-tactile"
                           onClick={() => void copyText(formattedJson, setCopiedJson)}
                         >
                           {copiedJson ? 'Copied!' : 'Copy JSON'}
@@ -401,9 +454,9 @@ export function App() {
                 )}
               </div>
             </section>
-          </main>
+          </section>
 
-          <section className="steps-section" aria-label="How it works">
+          <section className="steps-section scroll-reveal" aria-label="How it works">
             <div className="step-card" onPointerMove={handleSpotlightMove}>
               <div className="step-card-num">Step 01</div>
               <h3>Install the dev dependency</h3>
@@ -432,8 +485,10 @@ export function App() {
               <pre className="step-code">npx circle-to-fix</pre>
             </div>
           </section>
+        </main>
 
-          <footer className="footer">
+        <footer className="site-footer">
+          <div className="site-footer-inner">
             <span>
               Part of{' '}
               <a href="https://ansorg.dev" target="_blank" rel="noreferrer">
@@ -459,8 +514,8 @@ export function App() {
                 @ansorgdev
               </a>
             </div>
-          </footer>
-        </div>
+          </div>
+        </footer>
       </div>
 
       <WebFeedbackOverlay
