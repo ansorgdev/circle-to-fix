@@ -4,6 +4,14 @@ export const TOUCH_MIN_STROKE_DISTANCE_PX = 8;
 
 export interface VisualViewportMetricsInput {
   innerHeight: number;
+  /**
+   * Optional height of the layout viewport / fixed-position containing block
+   * (e.g. a `position: fixed; inset: 0` container's `clientHeight` or
+   * `document.documentElement.clientHeight`). When provided and positive,
+   * occlusion is measured against this height so `position: fixed; bottom`
+   * never over-lifts if `window.innerHeight` differs from the fixed containing block.
+   */
+  layoutViewportHeight?: number | null;
   visualViewportHeight?: number | null;
   visualViewportOffsetTop?: number | null;
 }
@@ -44,7 +52,8 @@ export function shouldShowTouchTrigger(
 
 /**
  * Computes bottom keyboard inset and top visual-viewport offset from
- * `window.innerHeight` and `window.visualViewport` measurements.
+ * the layout viewport (`layoutViewportHeight` / `window.innerHeight`) and
+ * `window.visualViewport` measurements.
  */
 export function computeVisualViewportMetrics(
   input: VisualViewportMetricsInput
@@ -53,12 +62,22 @@ export function computeVisualViewportMetrics(
     Number.isFinite(input.innerHeight) && input.innerHeight > 0
       ? input.innerHeight
       : 0;
+  const layoutHeight =
+    typeof input.layoutViewportHeight === 'number' &&
+    Number.isFinite(input.layoutViewportHeight) &&
+    input.layoutViewportHeight > 0
+      ? input.layoutViewportHeight
+      : innerHeight;
+  if (layoutHeight <= 0) {
+    return { keyboardInset: 0, topOffset: 0 };
+  }
+
   const visualHeight =
     typeof input.visualViewportHeight === 'number' &&
     Number.isFinite(input.visualViewportHeight) &&
     input.visualViewportHeight > 0
       ? input.visualViewportHeight
-      : innerHeight;
+      : layoutHeight;
   const offsetTop =
     typeof input.visualViewportOffsetTop === 'number' &&
     Number.isFinite(input.visualViewportOffsetTop) &&
@@ -66,9 +85,18 @@ export function computeVisualViewportMetrics(
       ? input.visualViewportOffsetTop
       : 0;
 
-  const rawKeyboardInset = innerHeight - visualHeight - offsetTop;
+  // Measure the visual viewport bottom edge relative to the layout viewport
+  // (`position: fixed` containing block):
+  // - `resizes-visual`: layoutHeight stays fixed while visualHeight shrinks -> real gap.
+  // - `resizes-content`: both shrink together -> gap is ~0 (fixed bottom already clears the keyboard).
+  // - Ignore <= 1px fractional-DPR rounding noise (e.g. 2.625x/3.5x Android displays).
+  const visualViewportBottom = offsetTop + visualHeight;
+  const rawKeyboardInset = layoutHeight - visualViewportBottom;
+  const keyboardInset =
+    rawKeyboardInset > 1 ? Math.round(rawKeyboardInset) : 0;
+
   return {
-    keyboardInset: Math.max(0, Math.round(rawKeyboardInset)),
+    keyboardInset,
     topOffset: Math.max(0, Math.round(offsetTop)),
   };
 }
@@ -107,8 +135,12 @@ export function isSignificantStroke(
 }
 
 /**
- * Builds a safe-area-aware CSS `bottom` value, accounting for an optional
- * virtual keyboard inset without double-counting `env(safe-area-inset-bottom)`.
+ * Builds a safe-area-aware CSS `bottom` value for fixed bottom UI.
+ *
+ * When the virtual keyboard is open (`keyboardInsetPx > 0`), anchors directly
+ * above the keyboard top (`basePx + keyboardInsetPx`) without adding
+ * `env(safe-area-inset-bottom)` because the keyboard already overlaps the
+ * bottom safe area.
  */
 export function computeSafeAreaBottomCss(
   basePx: number,
@@ -120,7 +152,7 @@ export function computeSafeAreaBottomCss(
       ? Math.round(keyboardInsetPx)
       : 0;
   if (safeKeyboard > 0) {
-    return `calc(${safeBase}px + max(env(safe-area-inset-bottom, 0px), ${safeKeyboard}px))`;
+    return `${safeBase + safeKeyboard}px`;
   }
   return `calc(${safeBase}px + env(safe-area-inset-bottom, 0px))`;
 }

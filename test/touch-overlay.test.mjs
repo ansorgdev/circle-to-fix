@@ -33,7 +33,7 @@ describe('shouldShowTouchTrigger', () => {
 });
 
 describe('computeVisualViewportMetrics', () => {
-  it('returns zero insets when visualViewport matches innerHeight or is absent', () => {
+  it('returns zero insets when keyboard is closed or visualViewport is absent', () => {
     assert.deepEqual(
       computeVisualViewportMetrics({
         innerHeight: 844,
@@ -50,7 +50,7 @@ describe('computeVisualViewportMetrics', () => {
     );
   });
 
-  it('computes keyboardInset when virtual keyboard shrinks visualViewport', () => {
+  it('computes keyboardInset in visual-resize mode (innerHeight fixed, vv shrinks, offsetTop 0)', () => {
     assert.deepEqual(
       computeVisualViewportMetrics({
         innerHeight: 844,
@@ -59,9 +59,73 @@ describe('computeVisualViewportMetrics', () => {
       }),
       { keyboardInset: 336, topOffset: 0 }
     );
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 844,
+        layoutViewportHeight: 844,
+        visualViewportHeight: 508,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 336, topOffset: 0 }
+    );
   });
 
-  it('accounts for visualViewport.offsetTop and clamps negative values to zero', () => {
+  it('returns zero lift in content-resize mode (both innerHeight and vv shrink by the same amount)', () => {
+    // Chrome Android / WebView resizes-content: layout viewport and visualViewport both shrink
+    // by the keyboard height (844 -> 508), so fixed bottom already sits above the keyboard.
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 508,
+        visualViewportHeight: 508,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 508,
+        layoutViewportHeight: 508,
+        visualViewportHeight: 508,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+    // Fractional-DPR subpixel delta (e.g. Pixel 7 Pro 2.625x/3.5x) should not false-trigger lift.
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 508,
+        layoutViewportHeight: 508,
+        visualViewportHeight: 507.24,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+  });
+
+  it('anchors occlusion to layoutViewportHeight so Chrome Android never double-lifts or overshoots', () => {
+    // Content-mode where fixed containing block already shrank to 508 while innerHeight lags at 844.
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 844,
+        layoutViewportHeight: 508,
+        visualViewportHeight: 508,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+    // Visual-mode where dynamic browser chrome makes fixed containing block (788) smaller than innerHeight (844).
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 844,
+        layoutViewportHeight: 788,
+        visualViewportHeight: 452,
+        visualViewportOffsetTop: 0,
+      }),
+      { keyboardInset: 336, topOffset: 0 }
+    );
+  });
+
+  it('positions accurately during iOS-style visualViewport panning (offsetTop > 0)', () => {
     assert.deepEqual(
       computeVisualViewportMetrics({
         innerHeight: 844,
@@ -70,6 +134,18 @@ describe('computeVisualViewportMetrics', () => {
       }),
       { keyboardInset: 300, topOffset: 44 }
     );
+    // Fully panned to bottom of layout viewport -> no extra bottom lift needed.
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 844,
+        visualViewportHeight: 500,
+        visualViewportOffsetTop: 344,
+      }),
+      { keyboardInset: 0, topOffset: 344 }
+    );
+  });
+
+  it('safely handles transient overshoots, zero, negative, and NaN/Infinity metrics', () => {
     assert.deepEqual(
       computeVisualViewportMetrics({
         innerHeight: 844,
@@ -83,6 +159,24 @@ describe('computeVisualViewportMetrics', () => {
         innerHeight: Number.NaN,
         visualViewportHeight: Number.NaN,
         visualViewportOffsetTop: Number.NaN,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: 0,
+        layoutViewportHeight: Number.NaN,
+        visualViewportHeight: 500,
+        visualViewportOffsetTop: 44,
+      }),
+      { keyboardInset: 0, topOffset: 0 }
+    );
+    assert.deepEqual(
+      computeVisualViewportMetrics({
+        innerHeight: Number.POSITIVE_INFINITY,
+        layoutViewportHeight: -100,
+        visualViewportHeight: Number.NEGATIVE_INFINITY,
+        visualViewportOffsetTop: Number.POSITIVE_INFINITY,
       }),
       { keyboardInset: 0, topOffset: 0 }
     );
@@ -152,18 +246,30 @@ describe('isSignificantStroke', () => {
 });
 
 describe('safe-area and textarea height helpers', () => {
-  it('formats bottom CSS with safe-area-inset-bottom and keyboard inset', () => {
+  it('uses safe-area-inset-bottom only when keyboard is closed and never adds it on top of a keyboard inset', () => {
     assert.equal(
       computeSafeAreaBottomCss(16),
       'calc(16px + env(safe-area-inset-bottom, 0px))'
     );
     assert.equal(
-      computeSafeAreaBottomCss(16, 320),
-      'calc(16px + max(env(safe-area-inset-bottom, 0px), 320px))'
+      computeSafeAreaBottomCss(16, 0),
+      'calc(16px + env(safe-area-inset-bottom, 0px))'
+    );
+    assert.equal(computeSafeAreaBottomCss(16, 320), '336px');
+    assert.equal(computeSafeAreaBottomCss(22, 280), '302px');
+    // Small keyboard inset should not fall back to a larger safe-area-inset-bottom.
+    assert.equal(computeSafeAreaBottomCss(16, 12), '28px');
+    assert.equal(
+      computeSafeAreaBottomCss(16, 320).includes('safe-area-inset-bottom'),
+      false
     );
     assert.equal(
       computeSafeAreaBottomCss(-10, -5),
       'calc(0px + env(safe-area-inset-bottom, 0px))'
+    );
+    assert.equal(
+      computeSafeAreaBottomCss(16, Number.NaN),
+      'calc(16px + env(safe-area-inset-bottom, 0px))'
     );
   });
 

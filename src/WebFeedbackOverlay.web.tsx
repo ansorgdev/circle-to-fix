@@ -773,20 +773,27 @@ export function WebFeedbackOverlay({
       return { keyboardInset: 0, topOffset: 0, visualHeight: 800 };
     }
     const vv = window.visualViewport;
+    const layoutViewportHeight =
+      typeof document !== 'undefined'
+        ? document.documentElement?.clientHeight
+        : undefined;
     const metrics = computeVisualViewportMetrics({
       innerHeight: window.innerHeight,
+      layoutViewportHeight,
       visualViewportHeight: vv?.height,
       visualViewportOffsetTop: vv?.offsetTop,
     });
     return {
       ...metrics,
-      visualHeight: vv?.height ?? window.innerHeight,
+      visualHeight:
+        vv?.height ?? (layoutViewportHeight || window.innerHeight),
     };
   });
 
   const isControlledActive = active !== undefined;
   const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
 
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const touchPillContentRef = useRef<HTMLDivElement | null>(null);
@@ -825,6 +832,21 @@ export function WebFeedbackOverlay({
     []
   );
 
+  const readLayoutViewportHeight = useCallback((): number => {
+    const overlayHeight = overlayRef.current?.clientHeight ?? 0;
+    if (Number.isFinite(overlayHeight) && overlayHeight > 0) {
+      return overlayHeight;
+    }
+    const docHeight =
+      typeof document !== 'undefined'
+        ? (document.documentElement?.clientHeight ?? 0)
+        : 0;
+    if (Number.isFinite(docHeight) && docHeight > 0) {
+      return docHeight;
+    }
+    return typeof window !== 'undefined' ? window.innerHeight : 0;
+  }, []);
+
   const resizeNoteInput = useCallback((el: HTMLTextAreaElement | null) => {
     if (!el || typeof window === 'undefined') return;
     el.style.height = 'auto';
@@ -832,9 +854,11 @@ export function WebFeedbackOverlay({
     // add vertical border thickness so setting height doesn't clip content and trigger a scrollbar.
     const borderY = Math.max(0, el.offsetHeight - el.clientHeight);
     const vv = window.visualViewport;
-    const vvHeight = vv?.height ?? window.innerHeight;
+    const layoutViewportHeight = readLayoutViewportHeight();
+    const vvHeight = vv?.height ?? layoutViewportHeight;
     const { keyboardInset } = computeVisualViewportMetrics({
       innerHeight: window.innerHeight,
+      layoutViewportHeight,
       visualViewportHeight: vv?.height,
       visualViewportOffsetTop: vv?.offsetTop,
     });
@@ -842,7 +866,7 @@ export function WebFeedbackOverlay({
     const neededHeight = el.scrollHeight + borderY;
     el.style.height = `${Math.min(neededHeight, maxHeight)}px`;
     el.style.overflowY = neededHeight > maxHeight ? 'auto' : 'hidden';
-  }, []);
+  }, [readLayoutViewportHeight]);
 
   const clearAll = useCallback(() => {
     setStrokes([]);
@@ -958,30 +982,58 @@ export function WebFeedbackOverlay({
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') return;
-    const syncViewport = () => {
+    let rafId: number | null = null;
+    const readViewport = () => {
       setViewportWidth(window.innerWidth);
       const vv = window.visualViewport;
+      const layoutViewportHeight = readLayoutViewportHeight();
       const metrics = computeVisualViewportMetrics({
         innerHeight: window.innerHeight,
+        layoutViewportHeight,
         visualViewportHeight: vv?.height,
         visualViewportOffsetTop: vv?.offsetTop,
       });
-      setViewportMetrics({
-        ...metrics,
-        visualHeight: vv?.height ?? window.innerHeight,
-      });
+      const visualHeight =
+        typeof vv?.height === 'number' &&
+        Number.isFinite(vv.height) &&
+        vv.height > 0
+          ? vv.height
+          : layoutViewportHeight;
+      setViewportMetrics((prev) =>
+        prev.keyboardInset === metrics.keyboardInset &&
+        prev.topOffset === metrics.topOffset &&
+        prev.visualHeight === visualHeight
+          ? prev
+          : {
+              ...metrics,
+              visualHeight,
+            }
+      );
     };
-    syncViewport();
+    const syncViewport = () => {
+      readViewport();
+      if (typeof window.requestAnimationFrame === 'function') {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          readViewport();
+        });
+      }
+    };
+    readViewport();
     window.addEventListener('resize', syncViewport);
     const vv = window.visualViewport;
     vv?.addEventListener('resize', syncViewport);
     vv?.addEventListener('scroll', syncViewport);
     return () => {
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener('resize', syncViewport);
       vv?.removeEventListener('resize', syncViewport);
       vv?.removeEventListener('scroll', syncViewport);
     };
-  }, [enabled]);
+  }, [enabled, readLayoutViewportHeight]);
 
   useEffect(() => {
     if (!enabled || !isArmed || typeof document === 'undefined') return;
@@ -1358,6 +1410,7 @@ export function WebFeedbackOverlay({
 
   return (
     <div
+      ref={overlayRef}
       data-feedback-ignore="true"
       style={{
         position: 'fixed',
