@@ -1,0 +1,967 @@
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  DEFAULT_NATIVE_FEEDBACK_ENDPOINT,
+  NativeScreenMetrics,
+  NativeStroke,
+  buildNativeFeedbackPayload,
+  computeNativeDockBottomOffset,
+  readNativeEnvEndpoint,
+  readNativeEnvToken,
+  strokeToSvgPath,
+} from './nativeOverlay';
+import {
+  TOUCH_MIN_STROKE_DISTANCE_PX,
+  isSignificantStroke,
+  shouldShowTouchTrigger,
+} from './touchOverlay';
+import { WebFeedbackOverlayProps, isDevEnvironment } from './types';
+
+interface RNEventSubscription {
+  remove?: () => void;
+}
+
+interface RNWindowDimensions {
+  width: number;
+  height: number;
+  scale: number;
+}
+
+interface RNPanResponderGestureEvent {
+  nativeEvent: {
+    locationX?: number;
+    locationY?: number;
+    pageX?: number;
+    pageY?: number;
+  };
+}
+
+interface RNPanResponderInstance {
+  panHandlers: Record<string, unknown>;
+}
+
+interface RNKeyboardEvent {
+  endCoordinates?: {
+    height?: number;
+  };
+}
+
+interface ReactNativeModule {
+  View: React.ComponentType<Record<string, unknown>>;
+  Text: React.ComponentType<Record<string, unknown>>;
+  TextInput: React.ComponentType<Record<string, unknown>>;
+  Pressable: React.ComponentType<Record<string, unknown>>;
+  StyleSheet: {
+    absoluteFillObject: Record<string, unknown>;
+  };
+  Dimensions: {
+    get: (dim: 'window' | 'screen') => RNWindowDimensions;
+    addEventListener: (
+      type: 'change',
+      handler: (payload: { window: RNWindowDimensions }) => void
+    ) => RNEventSubscription | void;
+  };
+  Keyboard: {
+    addListener: (
+      eventName: string,
+      callback: (e: RNKeyboardEvent) => void
+    ) => RNEventSubscription;
+    dismiss: () => void;
+  };
+  Platform: {
+    OS: string;
+  };
+  PanResponder: {
+    create: (config: Record<string, unknown>) => RNPanResponderInstance;
+  };
+  InteractionManager?: {
+    runAfterInteractions?: (task: () => void) => { cancel?: () => void };
+  };
+}
+
+interface ReactNativeSvgModule {
+  Svg?: React.ComponentType<Record<string, unknown>>;
+  Path?: React.ComponentType<Record<string, unknown>>;
+  G?: React.ComponentType<Record<string, unknown>>;
+  default?: React.ComponentType<Record<string, unknown>>;
+}
+
+interface ViewShotModule {
+  captureScreen: (options?: {
+    format?: 'png' | 'jpg' | 'webm' | 'raw';
+    quality?: number;
+    result?: 'tmpfile' | 'base64' | 'zip-base64' | 'data-uri';
+  }) => Promise<string>;
+}
+
+interface ResolvedSvgModule {
+  Svg: React.ComponentType<Record<string, unknown>>;
+  Path: React.ComponentType<Record<string, unknown>>;
+  G?: React.ComponentType<Record<string, unknown>>;
+}
+
+let cachedRN: ReactNativeModule | null = null;
+let cachedSvg: ResolvedSvgModule | null = null;
+
+async function loadReactNative(): Promise<ReactNativeModule | null> {
+  if (cachedRN) return cachedRN;
+  try {
+    // @ts-expect-error -- optional peer dependency resolved at runtime in React Native
+    const mod = (await import('react-native')) as
+      | (ReactNativeModule & { default?: ReactNativeModule })
+      | null
+      | undefined;
+    const resolved = mod?.View ? mod : mod?.default;
+    if (resolved && resolved.View && resolved.Text && resolved.PanResponder) {
+      cachedRN = resolved;
+      return resolved;
+    }
+  } catch {
+    // React Native runtime not available (e.g. pure Node test/import)
+  }
+  return null;
+}
+
+async function loadReactNativeSvg(): Promise<ResolvedSvgModule | null> {
+  if (cachedSvg) return cachedSvg;
+  try {
+    // @ts-expect-error -- optional peer dependency resolved at runtime in React Native
+    const mod = (await import('react-native-svg')) as
+      | ReactNativeSvgModule
+      | null
+      | undefined;
+    const SvgComp = mod?.Svg ?? mod?.default;
+    const PathComp = mod?.Path;
+    if (SvgComp && PathComp) {
+      cachedSvg = { Svg: SvgComp, Path: PathComp, G: mod?.G };
+      return cachedSvg;
+    }
+  } catch {
+    // react-native-svg not installed
+  }
+  return null;
+}
+
+async function loadViewShot(): Promise<ViewShotModule | null> {
+  try {
+    // @ts-expect-error -- optional peer dependency resolved lazily when Save is pressed
+    const mod = (await import('react-native-view-shot')) as
+      | (ViewShotModule & { default?: ViewShotModule })
+      | null
+      | undefined;
+    const resolved = mod?.default ?? mod;
+    if (resolved && typeof resolved.captureScreen === 'function') {
+      return resolved;
+    }
+  } catch {
+    // react-native-view-shot not installed
+  }
+  return null;
+}
+
+function waitForCaptureFrame(rn: ReactNativeModule): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resolve();
+    };
+    const schedulePaintDelay = () => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          setTimeout(done, 40);
+        });
+      } else {
+        setTimeout(done, 50);
+      }
+    };
+    if (typeof rn.InteractionManager?.runAfterInteractions === 'function') {
+      rn.InteractionManager.runAfterInteractions(schedulePaintDelay);
+      // Bounded fallback in case an ongoing animation never settles interactions
+      setTimeout(done, 150);
+    } else {
+      schedulePaintDelay();
+    }
+  });
+}
+
+function extractTouchPoint(
+  evt: RNPanResponderGestureEvent
+): { x: number; y: number } | null {
+  const ne = evt?.nativeEvent;
+  if (!ne) return null;
+  const x = typeof ne.locationX === 'number' ? ne.locationX : ne.pageX;
+  const y = typeof ne.locationY === 'number' ? ne.locationY : ne.pageY;
+  if (typeof x !== 'number' || typeof y !== 'number') return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+function NativeFeedbackOverlayInner({
+  endpoint,
+  token,
+  getAppState,
+  onCapture,
+  zIndex = 99999,
+  bottomOffset = 0,
+  touchTrigger = 'auto',
+  touchTriggerPosition = 'bottom-right',
+  active,
+  onActiveChange,
+  dockPosition = 'auto',
+}: WebFeedbackOverlayProps) {
+  const [rn, setRn] = useState<ReactNativeModule | null>(() => cachedRN);
+  const [svgMod, setSvgMod] = useState<ResolvedSvgModule | null>(
+    () => cachedSvg
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!rn) {
+      void loadReactNative().then((mod) => {
+        if (!cancelled && mod) {
+          setRn(mod);
+          const win = mod.Dimensions.get('window');
+          setScreen({
+            width: win.width,
+            height: win.height,
+            scale: win.scale || 1,
+          });
+        }
+      });
+    }
+    if (!svgMod) {
+      void loadReactNativeSvg().then((mod) => {
+        if (!cancelled && mod) {
+          setSvgMod(mod);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [rn, svgMod]);
+
+  const [screen, setScreen] = useState<NativeScreenMetrics>(() => {
+    if (!rn) return { width: 390, height: 844, scale: 2 };
+    const win = rn.Dimensions.get('window');
+    return {
+      width: win.width,
+      height: win.height,
+      scale: win.scale || 1,
+    };
+  });
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const [uncontrolledArmed, setUncontrolledArmed] = useState(false);
+  const [strokes, setStrokes] = useState<NativeStroke[]>([]);
+  const [activeStroke, setActiveStroke] = useState<NativeStroke | null>(null);
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [toast, setToast] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const isControlledActive = active !== undefined;
+  const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
+
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const strokesRef = useRef<NativeStroke[]>(strokes);
+  const activeStrokeRef = useRef<NativeStroke | null>(activeStroke);
+  const isArmedRef = useRef<boolean>(isArmed);
+  const keyboardHeightRef = useRef<number>(keyboardHeight);
+  strokesRef.current = strokes;
+  activeStrokeRef.current = activeStroke;
+  isArmedRef.current = isArmed;
+  keyboardHeightRef.current = keyboardHeight;
+
+  const setArmed = useCallback(
+    (next: boolean) => {
+      if (next === isArmedRef.current) return;
+      if (!isControlledActive) {
+        setUncontrolledArmed(next);
+      }
+      onActiveChange?.(next);
+    },
+    [isControlledActive, onActiveChange]
+  );
+
+  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
+    setToast({ kind, text });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!rn) return;
+    const sub = rn.Dimensions.addEventListener('change', ({ window: win }) => {
+      setScreen({
+        width: win.width,
+        height: win.height,
+        scale: win.scale || 1,
+      });
+    });
+    return () => {
+      sub?.remove?.();
+    };
+  }, [rn]);
+
+  useEffect(() => {
+    if (!rn) return;
+    const isIOS = rn.Platform.OS === 'ios';
+    const showEvent = isIOS ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = isIOS ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = rn.Keyboard.addListener(showEvent, (e) => {
+      const h = e?.endCoordinates?.height;
+      setKeyboardHeight(typeof h === 'number' && Number.isFinite(h) ? h : 0);
+    });
+    const hideSub = rn.Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSub?.remove?.();
+      hideSub?.remove?.();
+    };
+  }, [rn]);
+
+  const clearAll = useCallback(() => {
+    setStrokes([]);
+    setActiveStroke(null);
+    setNote('');
+    setArmed(false);
+    rn?.Keyboard.dismiss();
+  }, [rn, setArmed]);
+
+  const panResponder = useMemo(() => {
+    if (!rn) return null;
+    const finishStroke = () => {
+      const current = activeStrokeRef.current;
+      activeStrokeRef.current = null;
+      setActiveStroke(null);
+      if (current && current.length > 0) {
+        const shouldKeep =
+          strokesRef.current.length === 0 ||
+          isSignificantStroke(current, TOUCH_MIN_STROKE_DISTANCE_PX);
+        if (shouldKeep) {
+          setStrokes((existing) => [...existing, current]);
+        }
+      }
+    };
+
+    return rn.PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (evt: RNPanResponderGestureEvent) => {
+        const pt = extractTouchPoint(evt);
+        if (!pt) return;
+        const next: NativeStroke = [pt];
+        activeStrokeRef.current = next;
+        setActiveStroke(next);
+      },
+      onPanResponderMove: (evt: RNPanResponderGestureEvent) => {
+        const pt = extractTouchPoint(evt);
+        if (!pt) return;
+        setActiveStroke((prev) => {
+          const next = prev ? [...prev, pt] : [pt];
+          activeStrokeRef.current = next;
+          return next;
+        });
+      },
+      onPanResponderRelease: finishStroke,
+      onPanResponderTerminate: finishStroke,
+    });
+  }, [rn]);
+
+  const handleSave = useCallback(async () => {
+    if (!rn || strokesRef.current.length === 0 || saving) return;
+    setSaving(true);
+    const resolvedEndpoint =
+      endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
+
+    try {
+      // Dismiss keyboard before screenshot so it doesn't cover the app
+      if (keyboardHeightRef.current > 0) {
+        rn.Keyboard.dismiss();
+        await new Promise<void>((resolve) => setTimeout(resolve, 140));
+      }
+
+      // Lazily load react-native-view-shot inside the capture path
+      const viewShot = await loadViewShot();
+      if (!viewShot) {
+        showToast(
+          'err',
+          'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.'
+        );
+        return;
+      }
+
+      // Hide overlay chrome (pill/dock/toast) while keeping red SVG strokes visible
+      setCapturing(true);
+      await waitForCaptureFrame(rn);
+
+      let imageDataUrl: string | null = null;
+      let captureError: string | null = null;
+      try {
+        imageDataUrl = await viewShot.captureScreen({
+          format: 'png',
+          result: 'base64',
+        });
+      } catch (captureErr) {
+        const rawErr =
+          captureErr instanceof Error
+            ? captureErr.message
+            : 'Failed to capture screenshot';
+        if (/rnviewshot|native module|cannot be null/i.test(rawErr)) {
+          captureError =
+            'react-native-view-shot native module unavailable — rebuild your Expo dev client.';
+        } else {
+          captureError = rawErr;
+        }
+        console.warn(
+          '[circle-to-fix] Native screenshot capture failed, saving metadata only:',
+          captureError
+        );
+      } finally {
+        setCapturing(false);
+      }
+
+      let appState: Record<string, unknown> | null = null;
+      if (getAppState) {
+        try {
+          appState = getAppState();
+        } catch (stateErr) {
+          appState = {
+            _error:
+              stateErr instanceof Error
+                ? stateErr.message
+                : 'Failed to read appState',
+          };
+        }
+      }
+
+      const payload = buildNativeFeedbackPayload({
+        imageDataUrl,
+        captureError,
+        note,
+        strokes: strokesRef.current,
+        screen,
+        platform: rn.Platform.OS,
+        appState,
+      });
+
+      if (onCapture) {
+        await onCapture(payload);
+        clearAll();
+        showToast(
+          'ok',
+          captureError
+            ? 'Captured (metadata only — screenshot failed)'
+            : 'Captured feedback!'
+        );
+        return;
+      }
+
+      const resolvedToken = token ?? readNativeEnvToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (resolvedToken) {
+        headers['X-Feedback-Token'] = resolvedToken;
+      }
+
+      const resp = await fetch(resolvedEndpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+
+      const result = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        id?: string;
+        forwardedToT3?: boolean;
+        t3Error?: string;
+      } | null;
+
+      if (!resp.ok || !result?.ok) {
+        const serverMsg =
+          typeof result?.error === 'string' && result.error.trim()
+            ? result.error.trim()
+            : `Server responded ${resp.status}`;
+        throw new Error(serverMsg);
+      }
+
+      const idLabel = `#${result.id ?? '?'}`;
+      clearAll();
+
+      if (result.forwardedToT3) {
+        showToast(
+          'ok',
+          captureError
+            ? `Sent ${idLabel} to T3 Code (metadata only)`
+            : `Sent ${idLabel} to T3 Code`
+        );
+      } else if (result.t3Error) {
+        showToast(
+          'err',
+          `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`
+        );
+      } else {
+        showToast(
+          'ok',
+          captureError
+            ? `Saved ${idLabel} to .feedback/ (metadata only)`
+            : `Saved ${idLabel} to .feedback/`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save';
+      const lower = msg.toLowerCase();
+      const isNetworkError =
+        lower.includes('network') ||
+        lower.includes('fetch') ||
+        lower.includes('load failed') ||
+        lower.includes('connect');
+      if (isNetworkError) {
+        const isLocalEndpoint =
+          /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
+            resolvedEndpoint
+          );
+        if (isLocalEndpoint) {
+          showToast(
+            'err',
+            `Cannot reach ${resolvedEndpoint} — on a phone, pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+          );
+        } else {
+          showToast(
+            'err',
+            `Cannot reach feedback server at ${resolvedEndpoint} — run: npx circle-to-fix --host 0.0.0.0`
+          );
+        }
+      } else {
+        showToast('err', `Save failed: ${msg}`);
+      }
+    } finally {
+      setCapturing(false);
+      setSaving(false);
+    }
+  }, [
+    clearAll,
+    endpoint,
+    getAppState,
+    note,
+    onCapture,
+    rn,
+    saving,
+    screen,
+    showToast,
+    token,
+  ]);
+
+  const allStrokes = useMemo(
+    () => (activeStroke ? [...strokes, activeStroke] : strokes),
+    [activeStroke, strokes]
+  );
+
+  if (!rn) {
+    return null;
+  }
+
+  const { View, Text, TextInput, Pressable, StyleSheet } = rn;
+  const hasStrokes = strokes.length > 0;
+  const canDraw = (isArmed || hasStrokes) && !saving && !capturing;
+  const showTouchTrigger = shouldShowTouchTrigger(
+    touchTrigger,
+    true,
+    isArmed,
+    hasStrokes
+  );
+  const armedPillActive = isArmed && !hasStrokes;
+  const showCornerPill = !saving && !capturing && (showTouchTrigger || armedPillActive);
+  const isLeftAnchored = touchTriggerPosition === 'bottom-left';
+  const dockBottom = computeNativeDockBottomOffset(bottomOffset, keyboardHeight);
+  const dockAtTop = dockPosition === 'top';
+
+  const handleArmPress = () => {
+    if (!svgMod) {
+      showToast(
+        'err',
+        'Missing react-native-svg — install react-native-svg to draw feedback circles.'
+      );
+      return;
+    }
+    setArmed(true);
+  };
+
+  return (
+    <View
+      pointerEvents="box-none"
+      style={[
+        StyleSheet.absoluteFillObject,
+        { zIndex, elevation: zIndex },
+      ]}
+    >
+      {/* Full-screen touch capture layer while circle mode is active */}
+      {canDraw && panResponder && (
+        <View
+          style={StyleSheet.absoluteFillObject}
+          {...panResponder.panHandlers}
+        />
+      )}
+
+      {/* Red freehand annotation strokes — kept visible during screenshot capture */}
+      {allStrokes.length > 0 && svgMod && (
+        <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+          <svgMod.Svg
+            width={screen.width}
+            height={screen.height}
+            style={StyleSheet.absoluteFillObject}
+          >
+            {allStrokes.map((stroke, idx) => {
+              const d = strokeToSvgPath(stroke);
+              if (!d) return null;
+              return (
+                <React.Fragment key={idx}>
+                  <svgMod.Path
+                    d={d}
+                    fill="none"
+                    stroke="rgba(0, 0, 0, 0.55)"
+                    strokeWidth={7}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <svgMod.Path
+                    d={d}
+                    fill="none"
+                    stroke="#FF2D55"
+                    strokeWidth={3.5}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </React.Fragment>
+              );
+            })}
+          </svgMod.Svg>
+        </View>
+      )}
+
+      {/* Floating corner Circle / Armed pill (hidden during capture) */}
+      {showCornerPill && (
+        <View
+          style={{
+            position: 'absolute',
+            bottom: Math.max(0, Math.round(bottomOffset)) + 20,
+            ...(isLeftAnchored ? { left: 16 } : { right: 16 }),
+            minHeight: 44,
+            minWidth: 44,
+            flexDirection: 'row',
+            alignItems: 'center',
+            backgroundColor: armedPillActive
+              ? 'rgba(12, 12, 16, 0.95)'
+              : 'rgba(14, 14, 18, 0.92)',
+            borderWidth: 1,
+            borderColor: armedPillActive
+              ? 'rgba(255, 45, 85, 0.75)'
+              : 'rgba(255, 255, 255, 0.2)',
+            borderRadius: 999,
+            paddingLeft: 13,
+            paddingRight: armedPillActive ? 6 : 16,
+            shadowColor: '#000000',
+            shadowOpacity: 0.45,
+            shadowRadius: 12,
+            shadowOffset: { width: 0, height: 6 },
+            elevation: 10,
+          }}
+        >
+          {armedPillActive ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <View
+                style={{
+                  width: 9,
+                  height: 9,
+                  borderRadius: 999,
+                  backgroundColor: '#FF2D55',
+                }}
+              />
+              <Text
+                style={{
+                  color: '#FFFFFF',
+                  fontSize: 14,
+                  fontWeight: '600',
+                }}
+              >
+                Drag to circle
+              </Text>
+              <Pressable
+                onPress={clearAll}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Cancel circle mode"
+                style={{
+                  backgroundColor: 'rgba(255, 255, 255, 0.14)',
+                  borderRadius: 999,
+                  paddingHorizontal: 14,
+                  minHeight: 36,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Text
+                  style={{
+                    color: '#FFFFFF',
+                    fontSize: 13,
+                    fontWeight: '600',
+                  }}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={handleArmPress}
+              accessibilityRole="button"
+              accessibilityLabel="Circle an element to give feedback"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+                minHeight: 44,
+                justifyContent: 'center',
+              }}
+            >
+              <View
+                style={{
+                  width: 14,
+                  height: 14,
+                  borderRadius: 999,
+                  borderWidth: 2.25,
+                  borderColor: '#FF2D55',
+                }}
+              />
+              <Text
+                style={{
+                  color: '#FFFFFF',
+                  fontSize: 14,
+                  fontWeight: '600',
+                }}
+              >
+                Circle
+              </Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+
+      {/* Floating note dock once at least one circle is drawn (hidden during capture) */}
+      {hasStrokes && !capturing && (
+        <View
+          style={{
+            position: 'absolute',
+            left: 16,
+            right: 16,
+            ...(dockAtTop ? { top: 48 } : { bottom: dockBottom }),
+            backgroundColor: 'rgba(14, 14, 18, 0.96)',
+            borderWidth: 1,
+            borderColor: 'rgba(255, 255, 255, 0.2)',
+            borderRadius: 18,
+            padding: 12,
+            gap: 10,
+            shadowColor: '#000000',
+            shadowOpacity: 0.65,
+            shadowRadius: 20,
+            shadowOffset: { width: 0, height: 10 },
+            elevation: 14,
+          }}
+        >
+          <TextInput
+            value={note}
+            onChangeText={setNote}
+            placeholder="What should change?"
+            placeholderTextColor="rgba(255, 255, 255, 0.45)"
+            multiline
+            autoFocus
+            editable={!saving}
+            style={{
+              backgroundColor: 'rgba(255, 255, 255, 0.08)',
+              color: '#FFFFFF',
+              borderWidth: 1,
+              borderColor: 'rgba(255, 255, 255, 0.14)',
+              borderRadius: 10,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              fontSize: 16,
+              lineHeight: 22,
+              minHeight: 44,
+              maxHeight: 140,
+              textAlignVertical: 'top',
+            }}
+          />
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              gap: 8,
+            }}
+          >
+            <Pressable
+              onPress={() => {
+                if (strokes.length <= 1) {
+                  clearAll();
+                } else {
+                  setStrokes((prev) => prev.slice(0, -1));
+                }
+              }}
+              disabled={saving}
+              accessibilityRole="button"
+              accessibilityLabel="Undo last stroke"
+              style={{
+                minHeight: 44,
+                minWidth: 64,
+                paddingHorizontal: 14,
+                borderRadius: 10,
+                backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: saving ? 0.5 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: '#F4F4F5',
+                  fontSize: 14,
+                  fontWeight: '600',
+                }}
+              >
+                Undo
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={clearAll}
+              disabled={saving}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel feedback"
+              style={{
+                minHeight: 44,
+                minWidth: 64,
+                paddingHorizontal: 14,
+                borderRadius: 10,
+                backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: saving ? 0.5 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: '#F4F4F5',
+                  fontSize: 14,
+                  fontWeight: '600',
+                }}
+              >
+                Cancel
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void handleSave()}
+              disabled={saving}
+              accessibilityRole="button"
+              accessibilityLabel="Save feedback"
+              style={{
+                minHeight: 44,
+                minWidth: 72,
+                paddingHorizontal: 18,
+                borderRadius: 10,
+                backgroundColor: '#FF2D55',
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: saving ? 0.7 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: '#FFFFFF',
+                  fontSize: 14,
+                  fontWeight: '700',
+                }}
+              >
+                {saving ? 'Saving…' : 'Save'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Confirmation / error toast (hidden during capture) */}
+      {toast && !capturing && (
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            left: 16,
+            right: 16,
+            bottom: hasStrokes && !dockAtTop ? dockBottom + 132 : Math.max(0, Math.round(bottomOffset)) + 26,
+            alignItems: 'center',
+          }}
+        >
+          <View
+            style={{
+              backgroundColor:
+                toast.kind === 'ok'
+                  ? 'rgba(16, 185, 129, 0.95)'
+                  : 'rgba(220, 38, 38, 0.95)',
+              borderRadius: 999,
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              shadowColor: '#000000',
+              shadowOpacity: 0.45,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 6 },
+              elevation: 12,
+            }}
+          >
+            <Text
+              style={{
+                color: '#FFFFFF',
+                fontSize: 13.5,
+                fontWeight: '600',
+                textAlign: 'center',
+              }}
+            >
+              {toast.text}
+            </Text>
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+export function WebFeedbackOverlay(props: WebFeedbackOverlayProps = {}) {
+  const enabled = props.enabled ?? isDevEnvironment();
+  if (!enabled) {
+    return null;
+  }
+  return <NativeFeedbackOverlayInner {...props} />;
+}

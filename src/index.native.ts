@@ -1,4 +1,4 @@
-export { WebFeedbackOverlay } from './WebFeedbackOverlay';
+export { WebFeedbackOverlay } from './WebFeedbackOverlay.native';
 export { WebDeviceFrame } from './WebDeviceFrame';
 export type {
   DeviceFrameSwitcherVisibility,

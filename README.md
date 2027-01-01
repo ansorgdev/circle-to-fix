@@ -10,7 +10,7 @@ Hold **Shift** (or **Alt**), circle anything in your running web app, type a sho
 
 ![Circle to Fix demo — hold Shift, circle a UI bug, type a note, press Enter, and the annotated screenshot plus component source land in your agent's payload](https://raw.githubusercontent.com/ansorgdev/circle-to-fix/main/demo.gif)
 
-Works out of the box with **Expo / React Native Web** (conditional package exports resolve to zero-overhead no-op stubs on iOS & Android) and **plain React** (Vite, Next.js, etc.).
+Works out of the box with **plain React** (Vite, Next.js, etc.), **Expo / React Native Web**, and **React Native / Expo dev builds** on iOS & Android (dev-only; renders nothing in production).
 
 ### What's included
 
@@ -72,6 +72,51 @@ In your browser:
 1. Hold **Shift** and drag to circle what needs changing — or on phones/tablets, tap the floating **Circle** button and drag with your finger (draw multiple strokes if needed).
 2. Type a short note in the floating bar and press **Enter** / tap **Save** (`Esc` or **Cancel** disarms, **Undo** removes the last stroke).
 3. Your annotated PNG and JSON metadata are saved to `.feedback/` and sent straight to your T3 Code thread (or copied to your clipboard).
+
+---
+
+## React Native / Expo dev builds
+
+`<WebFeedbackOverlay />` also runs natively inside React Native & Expo dev builds (`expo-dev-client` / Expo Go) via the `"react-native"` conditional export. It renders nothing in production (`__DEV__ === false`) with near-zero overhead.
+
+### 1. Install optional native peer dependencies
+
+```bash
+npx expo install react-native-svg react-native-view-shot
+```
+
+> **Note:** `react-native-view-shot` includes native code — rebuild your Expo dev client (`npx expo run:ios` / `npx expo run:android` or EAS dev build) after installing it.
+
+### 2. Mount `<WebFeedbackOverlay />` at your app root
+
+```tsx
+import { WebFeedbackOverlay } from 'circle-to-fix';
+
+export default function App() {
+  return (
+    <>
+      <YourApp />
+      <WebFeedbackOverlay
+        endpoint={process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT}
+        token={process.env.EXPO_PUBLIC_CIRCLE_TO_FIX_TOKEN}
+        getAppState={() => ({
+          route: currentRoute,
+        })}
+      />
+    </>
+  );
+}
+```
+
+### 3. Start the receiver on your LAN
+
+When testing on a physical phone, bind the receiver to your LAN interface and point `endpoint` (or `EXPO_PUBLIC_CIRCLE_TO_FIX_ENDPOINT`) at your computer's LAN IP:
+
+```bash
+npx circle-to-fix --host 0.0.0.0 --t3-thread <threadId>
+```
+
+Tap the floating **Circle** pill in your app, drag with your finger to draw one or more red circles, type a note, and tap **Save** — the overlay hides its chrome for the capture frame, screenshots the app with the red strokes burned in, and POSTs the PNG + metadata (circle bounds, screen size, platform, and `getAppState()`) to the same local receiver.
 
 ---
 
