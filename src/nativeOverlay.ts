@@ -40,7 +40,11 @@ export interface RNGHBaseGestureLike<T = unknown> {
   enabled?: (enabled: boolean) => T;
   runOnJS?: (runOnJS: boolean) => T;
   shouldCancelWhenOutside?: (value: boolean) => T;
+  manualActivation?: (value: boolean) => T;
   onTouchesDown?: (
+    cb: (event: RNGHGestureEventLike, stateManager?: RNGHStateManagerLike) => void
+  ) => T;
+  onTouchesUp?: (
     cb: (event: RNGHGestureEventLike, stateManager?: RNGHStateManagerLike) => void
   ) => T;
   onBegin?: (cb: (event: RNGHGestureEventLike) => void) => T;
@@ -523,9 +527,17 @@ export function buildNativeDrawPanGesture(
   if (typeof pan.runOnJS === 'function') {
     pan = pan.runOnJS(NATIVE_DRAW_PAN_CONFIG.runOnJS);
   }
+  if (typeof pan.manualActivation === 'function') {
+    pan = pan.manualActivation(true);
+  }
   if (typeof pan.onTouchesDown === 'function') {
     pan = pan.onTouchesDown((_event, stateManager) => {
       stateManager?.activate?.();
+    });
+  }
+  if (typeof pan.onTouchesUp === 'function') {
+    pan = pan.onTouchesUp((_event, stateManager) => {
+      stateManager?.end?.();
     });
   }
   if (typeof pan.onBegin === 'function') {
@@ -554,10 +566,15 @@ export function buildNativeDrawPanGesture(
 export function buildNativePillGesture(
   gestureBuilder: RNGHGestureBuilderLike,
   callbacks: NativePillGestureCallbacks
-): unknown {
+): RNGHPanGestureLike {
+  // Single manually-activated Pan that claims the touch on finger-down, so the
+  // host app's gesture handlers can't steal a pill drag (or a tap) mid-way.
   let pan = gestureBuilder.Pan();
   if (typeof pan.minDistance === 'function') {
-    pan = pan.minDistance(PILL_DRAG_SLOP_PX);
+    pan = pan.minDistance(0);
+  }
+  if (typeof pan.manualActivation === 'function') {
+    pan = pan.manualActivation(true);
   }
   if (typeof pan.shouldCancelWhenOutside === 'function') {
     pan = pan.shouldCancelWhenOutside(false);
@@ -565,48 +582,55 @@ export function buildNativePillGesture(
   if (typeof pan.runOnJS === 'function') {
     pan = pan.runOnJS(true);
   }
+  if (typeof pan.onTouchesDown === 'function') {
+    pan = pan.onTouchesDown((_event, stateManager) => {
+      stateManager?.activate?.();
+    });
+  }
+  let moved = false;
+  const readTranslation = (e: { translationX?: number; translationY?: number } | undefined) => {
+    const tx =
+      e && typeof e.translationX === 'number' && Number.isFinite(e.translationX)
+        ? e.translationX
+        : 0;
+    const ty =
+      e && typeof e.translationY === 'number' && Number.isFinite(e.translationY)
+        ? e.translationY
+        : 0;
+    return { tx, ty };
+  };
   if (typeof pan.onStart === 'function') {
     pan = pan.onStart(() => {
+      moved = false;
       callbacks.onDragStart();
     });
   }
   if (typeof pan.onUpdate === 'function') {
     pan = pan.onUpdate((e) => {
-      const tx = typeof e.translationX === 'number' && Number.isFinite(e.translationX)
-        ? e.translationX
-        : 0;
-      const ty = typeof e.translationY === 'number' && Number.isFinite(e.translationY)
-        ? e.translationY
-        : 0;
-      callbacks.onDragUpdate(tx, ty);
+      const { tx, ty } = readTranslation(e as { translationX?: number; translationY?: number });
+      if (!moved && Math.hypot(tx, ty) >= PILL_DRAG_SLOP_PX) {
+        moved = true;
+      }
+      if (moved) {
+        callbacks.onDragUpdate(tx, ty);
+      }
+    });
+  }
+  if (typeof pan.onEnd === 'function') {
+    pan = pan.onEnd((e) => {
+      const { tx, ty } = readTranslation(e as { translationX?: number; translationY?: number });
+      const dragged = moved || Math.hypot(tx, ty) >= PILL_DRAG_SLOP_PX;
+      if (dragged) {
+        callbacks.onDragUpdate(tx, ty);
+      } else {
+        callbacks.onTap();
+      }
     });
   }
   if (typeof pan.onFinalize === 'function') {
     pan = pan.onFinalize(() => {
       callbacks.onDragFinalize();
     });
-  }
-
-  let tap = gestureBuilder.Tap();
-  if (typeof tap.maxDistance === 'function') {
-    tap = tap.maxDistance(PILL_DRAG_SLOP_PX);
-  }
-  if (typeof tap.runOnJS === 'function') {
-    tap = tap.runOnJS(true);
-  }
-  if (typeof tap.onEnd === 'function') {
-    tap = tap.onEnd((_e, success) => {
-      if (success) {
-        callbacks.onTap();
-      }
-    });
-  }
-
-  if (typeof gestureBuilder.Exclusive === 'function') {
-    return gestureBuilder.Exclusive(pan, tap);
-  }
-  if (typeof gestureBuilder.Race === 'function') {
-    return gestureBuilder.Race(pan, tap);
   }
   return pan;
 }

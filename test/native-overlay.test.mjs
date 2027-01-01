@@ -349,8 +349,16 @@ function createMockRNGH() {
         config.calls.runOnJS = v;
         return chain;
       },
+      manualActivation(v) {
+        config.calls.manualActivation = v;
+        return chain;
+      },
       onTouchesDown(cb) {
         config.handlers.onTouchesDown = cb;
+        return chain;
+      },
+      onTouchesUp(cb) {
+        config.handlers.onTouchesUp = cb;
         return chain;
       },
       onBegin(cb) {
@@ -501,57 +509,47 @@ describe('native RNGH drawing gesture & stroke finalization', () => {
 });
 
 describe('native movable & collapsible pill helpers', () => {
-  it('builds RNGH Exclusive(Pan, Tap) pill gesture with drag slop and JS callbacks', () => {
+  it('builds a manually-activated RNGH steal-proof pill pan that distinguishes tap from drag', () => {
     const mockRNGH = createMockRNGH();
     const events = [];
-
-    const composite = buildNativePillGesture(mockRNGH, {
+    const pan = buildNativePillGesture(mockRNGH, {
       onDragStart: () => events.push(['start']),
       onDragUpdate: (tx, ty) => events.push(['update', tx, ty]),
       onDragFinalize: () => events.push(['finalize']),
       onTap: () => events.push(['tap']),
     });
-
-    assert.equal(composite.composite, 'Exclusive');
-    assert.equal(composite.gestures.length, 2);
-
-    const [pan, tap] = composite.gestures;
     assert.equal(pan.config.kind, 'Pan');
-    assert.equal(pan.config.calls.minDistance, PILL_DRAG_SLOP_PX);
+    assert.equal(pan.config.calls.minDistance, 0);
+    assert.equal(pan.config.calls.manualActivation, true);
     assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
     assert.equal(pan.config.calls.runOnJS, true);
 
-    assert.equal(tap.config.kind, 'Tap');
-    assert.equal(tap.config.calls.maxDistance, PILL_DRAG_SLOP_PX);
-    assert.equal(tap.config.calls.runOnJS, true);
+    // Claims the touch on finger-down so the host's gesture handlers can't steal it
+    let activated = false;
+    pan.config.handlers.onTouchesDown({}, { activate: () => { activated = true; } });
+    assert.equal(activated, true);
 
-    // Failed tap must not trigger onTap; successful tap must trigger onTap
-    tap.config.handlers.onEnd({}, false);
-    tap.config.handlers.onEnd({}, true);
+    // Quick tap without movement -> onTap, no drag updates
+    pan.config.handlers.onStart({});
+    pan.config.handlers.onUpdate({ translationX: PILL_DRAG_SLOP_PX - 1, translationY: 0 });
+    pan.config.handlers.onEnd({ translationX: PILL_DRAG_SLOP_PX - 1, translationY: 0 });
+    pan.config.handlers.onFinalize({}, true);
+
+    // Drag past slop -> drag updates and finalize, no tap
     pan.config.handlers.onStart({});
     pan.config.handlers.onUpdate({ translationX: -24, translationY: -40 });
+    pan.config.handlers.onEnd({ translationX: -24, translationY: -40 });
     pan.config.handlers.onFinalize({}, true);
 
     assert.deepEqual(events, [
-      ['tap'],
       ['start'],
+      ['tap'],
+      ['finalize'],
+      ['start'],
+      ['update', -24, -40],
       ['update', -24, -40],
       ['finalize'],
     ]);
-
-    // Falls back to Race when Exclusive is unavailable
-    const raceOnly = {
-      Pan: mockRNGH.Pan,
-      Tap: mockRNGH.Tap,
-      Race: mockRNGH.Race,
-    };
-    const raced = buildNativePillGesture(raceOnly, {
-      onDragStart: () => {},
-      onDragUpdate: () => {},
-      onDragFinalize: () => {},
-      onTap: () => {},
-    });
-    assert.equal(raced.composite, 'Race');
   });
 
   it('computes default corner positions and clamps dragged coordinates within safe screen bounds', () => {
