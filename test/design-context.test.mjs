@@ -5,6 +5,7 @@ import {
   buildSelectorPath,
   collectCssVars,
   collectDesignContext,
+  collectElementsInBounds,
   computePinnedElementOffset,
   extractComputedStyles,
   getReactComponentInfo,
@@ -485,5 +486,108 @@ describe('isDevEnvironment', () => {
         process.env.NODE_ENV = prevNodeEnv;
       }
     }
+  });
+});
+
+describe('iframe piercing & page font fallback', () => {
+  it('pierces scaled same-origin iframes in collectElementsInBounds and maps rects to outer viewport', () => {
+    const innerHtml = makeEl({ tagName: 'HTML' });
+    const innerBody = makeEl({ tagName: 'BODY', parent: innerHtml });
+    const innerBtn = makeEl({
+      tagName: 'BUTTON',
+      attrs: { 'data-testid': 'inner-cta' },
+      innerText: 'Save',
+      parent: innerBody,
+      rect: { left: 20, top: 40, width: 100, height: 32 },
+    });
+    const innerDoc = {
+      documentElement: innerHtml,
+      body: innerBody,
+      elementsFromPoint(x, y) {
+        assert.ok(x >= 0 && y >= 0);
+        return [innerBtn, innerBody, innerHtml];
+      },
+    };
+    const innerWin = {
+      location: { origin: 'http://localhost:5173', href: 'http://localhost:5173/?__deviceFrame=1' },
+      getComputedStyle() {
+        return makeStyleDecl({
+          fontFamily: '"Inter", sans-serif',
+          fontSize: '14px',
+          color: 'rgb(255, 255, 255)',
+        });
+      },
+    };
+
+    const outerHtml = makeEl({ tagName: 'HTML' });
+    const outerBody = makeEl({ tagName: 'BODY', parent: outerHtml });
+    const iframeEl = makeEl({
+      tagName: 'IFRAME',
+      parent: outerBody,
+      rect: { left: 100, top: 50, width: 500, height: 1000 },
+      extra: {
+        offsetWidth: 400,
+        offsetHeight: 800,
+        contentDocument: innerDoc,
+        contentWindow: innerWin,
+      },
+    });
+    const outerDoc = {
+      documentElement: outerHtml,
+      body: outerBody,
+      elementsFromPoint() {
+        return [iframeEl, outerBody, outerHtml];
+      },
+    };
+    const outerWin = {
+      location: { origin: 'http://localhost:5173', href: 'http://localhost:5173/' },
+      getComputedStyle() {
+        return makeStyleDecl({ fontFamily: 'Times New Roman', fontSize: '16px' });
+      },
+    };
+
+    const els = collectElementsInBounds(
+      { x: 120, y: 90, width: 140, height: 60 },
+      outerDoc,
+      outerWin,
+      { pierceIframes: true }
+    );
+    assert.equal(els.length, 1);
+    assert.equal(els[0].tag, 'button');
+    assert.equal(els[0].testId, 'inner-cta');
+    // scale = 1.25 -> x = 100 + 20*1.25 = 125, y = 50 + 40*1.25 = 100, w = 125, h = 40
+    assert.deepEqual(els[0].rect, { x: 125, y: 100, width: 125, height: 40 });
+  });
+
+  it('falls back from browser default Times New Roman on body to circled element font', () => {
+    const html = makeEl({ tagName: 'HTML' });
+    const body = makeEl({ tagName: 'BODY', parent: html });
+    const appRoot = makeEl({ tagName: 'DIV', parent: body });
+    const doc = {
+      documentElement: html,
+      body,
+      styleSheets: [],
+      elementsFromPoint() {
+        return [appRoot, body, html];
+      },
+    };
+    const win = {
+      getComputedStyle(el) {
+        if (el === body) {
+          return makeStyleDecl({
+            backgroundColor: 'rgb(9, 9, 11)',
+            color: 'rgb(244, 244, 245)',
+            fontFamily: 'Times New Roman',
+            fontSize: '16px',
+          });
+        }
+        return makeStyleDecl({
+          fontFamily: 'ui-sans-serif, system-ui, sans-serif',
+        });
+      },
+    };
+
+    const ctx = collectDesignContext({ x: 10, y: 10, width: 100, height: 40 }, doc, win);
+    assert.equal(ctx?.page?.fontFamily, 'ui-sans-serif');
   });
 });

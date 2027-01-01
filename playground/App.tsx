@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import pkg from '../package.json';
 import {
   WebDeviceFrame,
   WebFeedbackOverlay,
@@ -99,7 +100,8 @@ export function App() {
                   height: '0.625rem',
                   borderRadius: 999,
                   backgroundColor: '#ff2d55',
-                  boxShadow: '0 0 14px #ff2d55cc',
+                  boxShadow:
+                    '0 0 6px #ff2d55, 0 0 14px rgba(255, 45, 85, 0.85), 0 0 24px rgba(255, 45, 85, 0.45)',
                   flexShrink: 0,
                 }}
               />
@@ -203,7 +205,7 @@ export function App() {
               >
                 {isDev && insideIframe ? 'Alt' : 'Shift'}
               </kbd>{' '}
-              and drag to circle any element below.
+              and drag (or tap <strong>Circle</strong> on touchscreens) to circle any element below.
             </p>
           </header>
 
@@ -268,7 +270,7 @@ export function App() {
                     border: '1px solid rgba(251, 113, 133, 0.3)',
                   }}
                 >
-                  v0.1.0
+                  v{pkg.version}
                 </span>
               </div>
 
@@ -483,6 +485,7 @@ export function App() {
       <WebFeedbackOverlay
         enabled
         shortcutKey={isDev ? 'Alt' : 'Shift'}
+        touchTrigger={insideIframe ? 'always' : 'auto'}
         getAppState={() => ({
           surface: insideIframe ? 'phone-iframe' : 'full-page',
           clicks,
@@ -498,8 +501,19 @@ export function App() {
       <WebFeedbackOverlay
         enabled
         shortcutKey="Shift"
+        touchTrigger="never"
         zIndex={100010}
-        bottomOffset={76}
+        bottomOffset={
+          typeof window !== 'undefined' && window.innerWidth < 640
+            ? 0
+            : typeof window !== 'undefined' &&
+                (window.innerWidth >= 3000 || window.innerHeight >= 1350)
+              ? 84
+              : typeof window !== 'undefined' &&
+                  (window.innerWidth >= 2200 || window.innerHeight >= 1150)
+                ? 74
+                : 66
+        }
         compositeIframes
         getAppState={() => ({
           surface: 'outer-shell',

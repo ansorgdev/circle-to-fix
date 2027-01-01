@@ -11,6 +11,7 @@ import {
   SWITCHER_SCROLL_CLEAR_DELTA_PX,
   computeSwitcherPresentation,
   computeSwitcherVisible,
+  isMobileViewportForDeviceFrame,
   isPointerNearSwitcherZone,
 } from './deviceFrameVisibility';
 import { DeviceFrameContext } from './frameContext';
@@ -107,6 +108,17 @@ function prefersReducedMotion(): boolean {
     return false;
   }
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function detectCoarsePointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return window.matchMedia('(pointer: coarse)').matches;
+  } catch {
+    return false;
+  }
 }
 
 function readWindowScrollY(): number {
@@ -284,6 +296,9 @@ export function WebDeviceFrame({
   );
   const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
     prefersReducedMotion()
+  );
+  const [isCoarsePointer, setIsCoarsePointer] = useState<boolean>(() =>
+    detectCoarsePointer()
   );
   const [scrollY, setScrollY] = useState<number>(() => readWindowScrollY());
   const [switcherFocused, setSwitcherFocused] = useState(false);
@@ -484,6 +499,25 @@ export function WebDeviceFrame({
     }
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     const onChange = () => setReducedMotion(mq.matches);
+    onChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, [enabled, insideIframe]);
+
+  useEffect(() => {
+    if (
+      !enabled ||
+      insideIframe ||
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return;
+    }
+    const mq = window.matchMedia('(pointer: coarse)');
+    const onChange = () => setIsCoarsePointer(mq.matches);
     onChange();
     if (typeof mq.addEventListener === 'function') {
       mq.addEventListener('change', onChange);
@@ -966,9 +1000,49 @@ export function WebDeviceFrame({
   const stageVisible = stagePhase === 'framed';
 
   const bezelPad = 14;
-  const barBottom = winSize.h < 680 ? 12 : 18;
-  const bottomBarSpace = winSize.h < 680 ? 78 : 92;
-  const topSpace = winSize.h < 680 ? 18 : 28;
+  const isTinyBar = winSize.w < 500;
+  const isCompactBar = winSize.w < 780;
+  const isLargeScreen = winSize.w >= 2200 || winSize.h >= 1150;
+  const isXLargeScreen = winSize.w >= 3000 || winSize.h >= 1350;
+  const pillPad = isTinyBar ? 4 : isXLargeScreen ? 6 : 5;
+  const btnFontSize = isTinyBar
+    ? 12
+    : isCompactBar
+      ? 13
+      : isXLargeScreen
+        ? 15.5
+        : isLargeScreen
+          ? 14.5
+          : winSize.w >= 1600
+            ? 14
+            : 13.5;
+  const btnPadY = isTinyBar
+    ? 6
+    : isCompactBar
+      ? 6
+      : isXLargeScreen
+        ? 9
+        : isLargeScreen
+          ? 8
+          : 7;
+  const btnPadX = isTinyBar
+    ? 11
+    : isCompactBar
+      ? 12
+      : isXLargeScreen
+        ? 20
+        : isLargeScreen
+          ? 18
+          : winSize.w >= 1600
+            ? 16
+            : 14;
+  const barBottom =
+    winSize.h < 680 ? 12 : isXLargeScreen ? 30 : isLargeScreen ? 24 : 18;
+  const approxSwitcherHeight = Math.round(
+    pillPad * 2 + btnPadY * 2 + btnFontSize * 1.35 + 2
+  );
+  const bottomBarSpace = barBottom + approxSwitcherHeight + (winSize.h < 680 ? 24 : 28);
+  const topSpace = winSize.h < 680 ? 18 : isXLargeScreen ? 36 : 28;
   const availW = Math.max(240, winSize.w - 48);
   const availH = Math.max(240, winSize.h - bottomBarSpace - topSpace);
 
@@ -1034,12 +1108,20 @@ export function WebDeviceFrame({
     postFrameRadius,
   ]);
 
+  const hideOnMobile = isMobileViewportForDeviceFrame({
+    viewportWidth: winSize.w,
+    isCoarsePointer,
+  });
+  const switcherClearance = barBottom + approxSwitcherHeight;
   const deviceFrameContextValue = useMemo(
-    () => ({ bottomOffset: frameState.presetId === 'full' ? 76 : 0 }),
-    [frameState.presetId]
+    () => ({
+      bottomOffset:
+        !hideOnMobile && frameState.presetId === 'full' ? switcherClearance : 0,
+    }),
+    [frameState.presetId, hideOnMobile, switcherClearance]
   );
 
-  if (!enabled || typeof window === 'undefined' || insideIframe) {
+  if (!enabled || typeof window === 'undefined' || insideIframe || hideOnMobile) {
     return <>{children}</>;
   }
 
@@ -1101,28 +1183,10 @@ export function WebDeviceFrame({
   const stageOpacityDuration = `${isStageExiting ? STAGE_EXIT_MS : STAGE_ENTER_MS}ms`;
   const bezelBlendDuration = `${isStageExiting ? 220 : 240}ms`;
 
-  // Responsive bottom selector sizing
-  const isTinyBar = winSize.w < 500;
-  const isCompactBar = winSize.w < 780;
+  // Responsive bottom selector layout flags
   const useAnchoredAccessory = winSize.w >= 860;
   const showRotateText = winSize.w >= 580;
   const showDimensions = winSize.w >= 520;
-  const pillPad = isTinyBar ? 4 : 5;
-  const btnFontSize = isTinyBar
-    ? 12
-    : isCompactBar
-      ? 13
-      : winSize.w >= 1600
-        ? 14
-        : 13.5;
-  const btnPadY = isTinyBar ? 6 : isCompactBar ? 6 : 7;
-  const btnPadX = isTinyBar
-    ? 11
-    : isCompactBar
-      ? 12
-      : winSize.w >= 1600
-        ? 16
-        : 14;
 
   const pillSurfaceStyle: React.CSSProperties = {
     display: 'flex',

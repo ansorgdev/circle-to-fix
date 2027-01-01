@@ -115,6 +115,16 @@ export function buildDevEnv(baseEnv, { endpoint, token } = {}) {
   return nextEnv;
 }
 
+export function buildWindowsShellCommand(cmd, args = []) {
+  const quote = (value) => {
+    const str = String(value);
+    if (str === '') return '""';
+    if (!/[\s"&|<>^%]/.test(str)) return str;
+    return `"${str.replace(/"/g, '""')}"`;
+  };
+  return [cmd, ...args].map(quote).join(' ');
+}
+
 function killProcessTree(child) {
   if (!child || child.killed || typeof child.pid !== 'number') return;
   if (process.platform === 'win32') {
@@ -262,13 +272,21 @@ async function runCli() {
     token: sharedToken,
   });
 
-  devProcess = spawn(devCmd, devArgs, {
-    cwd: CWD,
-    stdio: 'inherit',
-    env: devEnv,
-    shell: process.platform === 'win32',
-    detached: process.platform !== 'win32',
-  });
+  if (process.platform === 'win32') {
+    devProcess = spawn(buildWindowsShellCommand(devCmd, devArgs), {
+      cwd: CWD,
+      stdio: 'inherit',
+      env: devEnv,
+      shell: true,
+    });
+  } else {
+    devProcess = spawn(devCmd, devArgs, {
+      cwd: CWD,
+      stdio: 'inherit',
+      env: devEnv,
+      detached: true,
+    });
+  }
 
   devProcess.on('exit', (code) => {
     shutdown(code ?? 0);

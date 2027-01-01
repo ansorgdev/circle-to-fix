@@ -1,5 +1,11 @@
 export type FeedbackShortcutKey = 'Shift' | 'Alt';
 
+export type FeedbackTouchTriggerMode = 'auto' | 'always' | 'never';
+
+export type FeedbackTouchTriggerPosition = 'bottom-right' | 'bottom-left';
+
+export type FeedbackDockPosition = 'auto' | 'bottom' | 'top';
+
 export interface FeedbackBounds {
   x: number;
   y: number;
@@ -116,6 +122,45 @@ export interface WebFeedbackOverlayProps {
    * underneath the red annotation strokes. Defaults to `false`.
    */
   compositeIframes?: boolean;
+  /**
+   * Controls visibility of the floating touch trigger button used to arm circle
+   * mode without a keyboard.
+   * - `'auto'` (default): shown only on coarse-pointer devices (`(pointer: coarse)`),
+   *   so desktop users see zero extra chrome.
+   * - `'always'`: always show the floating touch trigger button.
+   * - `'never'`: hide the built-in touch trigger (use `active` / `onActiveChange`
+   *   to wire a custom trigger).
+   */
+  touchTrigger?: FeedbackTouchTriggerMode;
+  /**
+   * Corner placement for the floating touch trigger button.
+   * Defaults to `'bottom-right'`.
+   */
+  touchTriggerPosition?: FeedbackTouchTriggerPosition;
+  /**
+   * Optional controlled "circle mode" state. When `true`, dragging draws circles
+   * without holding `shortcutKey`.
+   */
+  active?: boolean;
+  /**
+   * Called when circle mode is armed or disarmed via the touch trigger, Cancel,
+   * Escape, Undo of the last stroke, device-frame clear, or after Save completes.
+   */
+  onActiveChange?: (active: boolean) => void;
+  /**
+   * Controls where the floating note input dock appears after drawing a circle.
+   * - `'auto'` (default): bottom-anchored, flipping to the top if the circle
+   *   extends into the bottom third of the viewport.
+   * - `'bottom'`: always anchor the note input dock at the bottom.
+   * - `'top'`: always anchor the note input dock at the top.
+   */
+  dockPosition?: FeedbackDockPosition;
+  /**
+   * Optional element ref scoping where circles can be drawn. When provided,
+   * pointer strokes outside `targetRef.current`'s bounding box are ignored and
+   * active strokes are clamped inside it.
+   */
+  targetRef?: { readonly current: HTMLElement | null };
 }
 
 export type DeviceFrameSwitcherVisibility = 'auto' | 'always';

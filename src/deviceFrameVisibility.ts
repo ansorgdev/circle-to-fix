@@ -7,6 +7,25 @@ export const SWITCHER_REVEAL_HALF_WIDTH_PX = 180;
 export const SWITCHER_KEEP_OPEN_HALF_WIDTH_PX = 220;
 export const SWITCHER_INTERACTION_HOLD_MS = 1600;
 export const SWITCHER_SCROLL_CLEAR_DELTA_PX = 12;
+export const MOBILE_VIEWPORT_MAX_WIDTH_PX = 640;
+export const MOBILE_TOUCH_VIEWPORT_MAX_WIDTH_PX = 1024;
+
+/**
+ * Returns true when the current viewport is already a mobile/touch screen where
+ * rendering a desktop `Full / Phone / Tablet` device-frame switcher is redundant.
+ */
+export function isMobileViewportForDeviceFrame(params: {
+  viewportWidth: number;
+  isCoarsePointer: boolean;
+}): boolean {
+  const { viewportWidth, isCoarsePointer } = params;
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return false;
+  if (viewportWidth < MOBILE_VIEWPORT_MAX_WIDTH_PX) return true;
+  if (isCoarsePointer && viewportWidth <= MOBILE_TOUCH_VIEWPORT_MAX_WIDTH_PX) {
+    return true;
+  }
+  return false;
+}
 
 export interface SwitcherVisibilityInput {
   /** Configured visibility mode (`'auto'` by default). */

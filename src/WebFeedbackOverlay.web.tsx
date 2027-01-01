@@ -2,6 +2,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -25,6 +26,15 @@ import {
   computePinnedElementOffset,
 } from './designContext';
 import { DeviceFrameContext } from './frameContext';
+import {
+  TOUCH_MIN_STROKE_DISTANCE_PX,
+  computeNoteTextareaMaxHeight,
+  computeSafeAreaBottomCss,
+  computeSafeAreaTopCss,
+  computeVisualViewportMetrics,
+  isSignificantStroke,
+  shouldShowTouchTrigger,
+} from './touchOverlay';
 import {
   DEVICE_FRAME_CLEAR_MESSAGE_TYPE,
   DEVICE_FRAME_RADIUS_MESSAGE_TYPE,
@@ -289,8 +299,8 @@ async function captureDocumentToPng(
 ): Promise<string> {
   const vw = win.innerWidth;
   const vh = win.innerHeight;
-  const scrollX = win.scrollX || doc.documentElement.scrollLeft || 0;
-  const scrollY = win.scrollY || doc.documentElement.scrollTop || 0;
+  const scrollX = Math.max(0, win.scrollX || doc.documentElement.scrollLeft || 0);
+  const scrollY = Math.max(0, win.scrollY || doc.documentElement.scrollTop || 0);
   const scale = options.scale ?? Math.min(win.devicePixelRatio || 1, 2);
 
   const winGlobals = win as Window & typeof globalThis;
@@ -687,6 +697,33 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function waitForVisualViewportSettle(timeoutMs: number = 200): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const vv = window.visualViewport;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let rafId: number | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      vv?.removeEventListener('resize', onResize);
+      resolve();
+    };
+
+    const onResize = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => finish());
+    };
+
+    vv?.addEventListener('resize', onResize);
+    timer = setTimeout(finish, timeoutMs);
+  });
+}
+
 export function WebFeedbackOverlay({
   endpoint,
   token,
@@ -698,11 +735,27 @@ export function WebFeedbackOverlay({
   zIndex = 99999,
   bottomOffset: bottomOffsetProp,
   compositeIframes = false,
+  touchTrigger = 'auto',
+  touchTriggerPosition = 'bottom-right',
+  active,
+  onActiveChange,
+  dockPosition = 'auto',
+  targetRef,
 }: WebFeedbackOverlayProps = {}) {
   const { bottomOffset: ctxBottomOffset } = useContext(DeviceFrameContext);
   const bottomOffset = bottomOffsetProp ?? ctxBottomOffset;
   const [frameRadius, setFrameRadius] = useState(0);
   const [shortcutHeld, setShortcutHeld] = useState(false);
+  const [uncontrolledArmed, setUncontrolledArmed] = useState(false);
+  const [isCoarsePointer, setIsCoarsePointer] = useState(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return false;
+    }
+    return window.matchMedia('(pointer: coarse)').matches;
+  });
   const [strokes, setStrokes] = useState<Stroke[]>([]);
   const [activeStroke, setActiveStroke] = useState<Stroke | null>(null);
   const [note, setNote] = useState('');
@@ -715,14 +768,50 @@ export function WebFeedbackOverlay({
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window === 'undefined' ? 1280 : window.innerWidth
   );
+  const [viewportMetrics, setViewportMetrics] = useState(() => {
+    if (typeof window === 'undefined') {
+      return { keyboardInset: 0, topOffset: 0, visualHeight: 800 };
+    }
+    const vv = window.visualViewport;
+    const metrics = computeVisualViewportMetrics({
+      innerHeight: window.innerHeight,
+      visualViewportHeight: vv?.height,
+      visualViewportOffsetTop: vv?.offsetTop,
+    });
+    return {
+      ...metrics,
+      visualHeight: vv?.height ?? window.innerHeight,
+    };
+  });
 
+  const isControlledActive = active !== undefined;
+  const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
+
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const touchPillContentRef = useRef<HTMLDivElement | null>(null);
+  const touchPillMountedRef = useRef(false);
+  const [touchPillWidth, setTouchPillWidth] = useState<number | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDrawingRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
   const strokesRef = useRef<Stroke[]>(strokes);
   const activeStrokeRef = useRef<Stroke | null>(activeStroke);
+  const isArmedRef = useRef<boolean>(isArmed);
   strokesRef.current = strokes;
   activeStrokeRef.current = activeStroke;
+  isArmedRef.current = isArmed;
+
+  const setArmed = useCallback(
+    (next: boolean) => {
+      if (next === isArmedRef.current) return;
+      if (!isControlledActive) {
+        setUncontrolledArmed(next);
+      }
+      onActiveChange?.(next);
+    },
+    [isControlledActive, onActiveChange]
+  );
 
   const showToast = useCallback(
     (kind: 'ok' | 'err', text: string, copyPrompt?: string) => {
@@ -736,12 +825,33 @@ export function WebFeedbackOverlay({
     []
   );
 
+  const resizeNoteInput = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el || typeof window === 'undefined') return;
+    el.style.height = 'auto';
+    // scrollHeight is the padding-box height; under box-sizing: border-box,
+    // add vertical border thickness so setting height doesn't clip content and trigger a scrollbar.
+    const borderY = Math.max(0, el.offsetHeight - el.clientHeight);
+    const vv = window.visualViewport;
+    const vvHeight = vv?.height ?? window.innerHeight;
+    const { keyboardInset } = computeVisualViewportMetrics({
+      innerHeight: window.innerHeight,
+      visualViewportHeight: vv?.height,
+      visualViewportOffsetTop: vv?.offsetTop,
+    });
+    const maxHeight = computeNoteTextareaMaxHeight(vvHeight, keyboardInset > 0);
+    const neededHeight = el.scrollHeight + borderY;
+    el.style.height = `${Math.min(neededHeight, maxHeight)}px`;
+    el.style.overflowY = neededHeight > maxHeight ? 'auto' : 'hidden';
+  }, []);
+
   const clearAll = useCallback(() => {
     setStrokes([]);
     setActiveStroke(null);
     setNote('');
     isDrawingRef.current = false;
-  }, []);
+    activePointerIdRef.current = null;
+    setArmed(false);
+  }, [setArmed]);
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') return;
@@ -759,7 +869,9 @@ export function WebFeedbackOverlay({
       }
       if (
         e.key === 'Escape' &&
-        (strokesRef.current.length > 0 || activeStrokeRef.current !== null)
+        (strokesRef.current.length > 0 ||
+          activeStrokeRef.current !== null ||
+          isArmedRef.current)
       ) {
         e.preventDefault();
         clearAll();
@@ -784,6 +896,7 @@ export function WebFeedbackOverlay({
       setShortcutHeld(false);
       if (isDrawingRef.current) {
         isDrawingRef.current = false;
+        activePointerIdRef.current = null;
         setActiveStroke(null);
       }
     };
@@ -825,11 +938,68 @@ export function WebFeedbackOverlay({
   }, [clearAll, enabled, shortcutKey]);
 
   useEffect(() => {
-    if (!enabled || typeof window === 'undefined') return;
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    if (
+      !enabled ||
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return;
+    }
+    const mq = window.matchMedia('(pointer: coarse)');
+    setIsCoarsePointer(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsCoarsePointer(e.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
   }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled || typeof window === 'undefined') return;
+    const syncViewport = () => {
+      setViewportWidth(window.innerWidth);
+      const vv = window.visualViewport;
+      const metrics = computeVisualViewportMetrics({
+        innerHeight: window.innerHeight,
+        visualViewportHeight: vv?.height,
+        visualViewportOffsetTop: vv?.offsetTop,
+      });
+      setViewportMetrics({
+        ...metrics,
+        visualHeight: vv?.height ?? window.innerHeight,
+      });
+    };
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+    };
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled || !isArmed || typeof document === 'undefined') return;
+    const svg = svgRef.current;
+    const onTouchMove = (e: TouchEvent) => {
+      e.preventDefault();
+    };
+    svg?.addEventListener('touchmove', onTouchMove, { passive: false });
+
+    const docEl = document.documentElement;
+    const prevOverscroll = docEl.style.overscrollBehavior;
+    docEl.style.overscrollBehavior = 'none';
+
+    return () => {
+      svg?.removeEventListener('touchmove', onTouchMove);
+      docEl.style.overscrollBehavior = prevOverscroll;
+    };
+  }, [enabled, isArmed]);
 
   useEffect(() => {
     return () => {
@@ -837,52 +1007,105 @@ export function WebFeedbackOverlay({
     };
   }, []);
 
+  useLayoutEffect(() => {
+    if (strokes.length > 0) {
+      resizeNoteInput(noteInputRef.current);
+    }
+  }, [note, resizeNoteInput, strokes.length, viewportMetrics.visualHeight, viewportWidth]);
+
+  const canDraw = shortcutHeld || isArmed;
+
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
-      if (!shortcutHeld && strokes.length === 0) return;
+      if (!e.isPrimary) return;
+      if (!canDraw && strokes.length === 0) return;
       if (e.button !== 0) return;
+      if (activePointerIdRef.current !== null) return;
+      if (targetRef) {
+        const rect = targetRef.current?.getBoundingClientRect();
+        if (
+          !rect ||
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+        ) {
+          return;
+        }
+      }
       e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      activePointerIdRef.current = e.pointerId;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture is unsupported
+      }
       isDrawingRef.current = true;
       setActiveStroke([{ x: e.clientX, y: e.clientY }]);
     },
-    [shortcutHeld, strokes.length]
+    [canDraw, strokes.length, targetRef]
   );
 
-  const handlePointerMove = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
-    if (!isDrawingRef.current) return;
-    e.preventDefault();
-    const x = e.clientX;
-    const y = e.clientY;
-    setActiveStroke((prev) => {
-      if (!prev || prev.length === 0) return [{ x, y }];
-      const last = prev[prev.length - 1];
-      const dx = x - last.x;
-      const dy = y - last.y;
-      if (dx * dx + dy * dy < 9) return prev;
-      return [...prev, { x, y }];
-    });
-  }, []);
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) {
+        return;
+      }
+      e.preventDefault();
+      let x = e.clientX;
+      let y = e.clientY;
+      if (targetRef) {
+        const rect = targetRef.current?.getBoundingClientRect();
+        if (rect) {
+          const padX = rect.width > 12 ? 4 : 0;
+          const padY = rect.height > 12 ? 4 : 0;
+          x = Math.max(rect.left + padX, Math.min(rect.right - padX, x));
+          y = Math.max(rect.top + padY, Math.min(rect.bottom - padY, y));
+        }
+      }
+      setActiveStroke((prev) => {
+        if (!prev || prev.length === 0) return [{ x, y }];
+        const last = prev[prev.length - 1];
+        const dx = x - last.x;
+        const dy = y - last.y;
+        if (dx * dx + dy * dy < 9) return prev;
+        return [...prev, { x, y }];
+      });
+    },
+    [targetRef]
+  );
 
   const handlePointerUp = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
-    if (!isDrawingRef.current) return;
+    if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) {
+      return;
+    }
     e.preventDefault();
     isDrawingRef.current = false;
+    activePointerIdRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore if capture was already released
     }
-    setActiveStroke((prev) => {
-      if (prev && prev.length > 0) {
-        setStrokes((existing) => [...existing, prev]);
+    const currentStroke = activeStrokeRef.current;
+    setActiveStroke(null);
+    const isTouch = e.pointerType === 'touch';
+    if (currentStroke && currentStroke.length > 0) {
+      const shouldKeep =
+        !isTouch ||
+        strokesRef.current.length === 0 ||
+        isSignificantStroke(currentStroke, TOUCH_MIN_STROKE_DISTANCE_PX);
+      if (shouldKeep) {
+        setStrokes((existing) => [...existing, currentStroke]);
       }
-      return null;
-    });
-    // Focus the note input right after finishing a circle
-    requestAnimationFrame(() => {
-      noteInputRef.current?.focus();
-    });
+    }
+    // Focus the note input right after finishing a circle on non-touch pointers.
+    // On touch, let users inspect their circle or draw a 2nd stroke before opening the virtual keyboard.
+    if (!isTouch) {
+      requestAnimationFrame(() => {
+        noteInputRef.current?.focus();
+      });
+    }
   }, []);
 
   const handleSave = useCallback(async () => {
@@ -891,9 +1114,36 @@ export function WebFeedbackOverlay({
     const resolvedEndpoint =
       endpoint ?? readEnvEndpoint() ?? DEFAULT_FEEDBACK_ENDPOINT;
     try {
+      const isNoteFocused =
+        typeof document !== 'undefined' &&
+        noteInputRef.current !== null &&
+        document.activeElement === noteInputRef.current;
+      if (
+        (isNoteFocused && (isCoarsePointer || viewportMetrics.keyboardInset > 0)) ||
+        viewportMetrics.keyboardInset > 0
+      ) {
+        if (isNoteFocused) {
+          noteInputRef.current?.blur();
+        } else if (
+          typeof document !== 'undefined' &&
+          document.activeElement instanceof HTMLElement
+        ) {
+          document.activeElement.blur();
+        }
+        await waitForVisualViewportSettle(200);
+      }
+
       const bounds = computeBounds(strokes);
-      const elementsUnderCircle = bounds ? collectElementsInBounds(bounds) : [];
-      const designContext = bounds ? collectDesignContext(bounds) : null;
+      const elementsUnderCircle = bounds
+        ? collectElementsInBounds(bounds, undefined, undefined, {
+            pierceIframes: compositeIframes,
+          })
+        : [];
+      const designContext = bounds
+        ? collectDesignContext(bounds, undefined, undefined, {
+            pierceIframes: compositeIframes,
+          })
+        : null;
 
       let imageDataUrl: string | null = null;
       let captureError: string | null = null;
@@ -1055,7 +1305,7 @@ export function WebFeedbackOverlay({
     } finally {
       setSaving(false);
     }
-  }, [clearAll, compositeIframes, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes, token]);
+  }, [clearAll, compositeIframes, copyPromptOnSave, endpoint, getAppState, isCoarsePointer, note, onCapture, saving, showToast, strokes, token, viewportMetrics.keyboardInset]);
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),
@@ -1063,18 +1313,47 @@ export function WebFeedbackOverlay({
   );
 
   const dockAtTop = useMemo(() => {
+    if (dockPosition === 'bottom') return false;
+    if (dockPosition === 'top') return true;
+    if (isArmed) return false;
     if (typeof window === 'undefined' || strokes.length === 0) return false;
     const b = computeBounds(strokes);
     if (!b) return false;
     return b.y + b.height > window.innerHeight * 0.68;
-  }, [strokes]);
+  }, [dockPosition, isArmed, strokes]);
+
+  const hasStrokes = strokes.length > 0;
+  const showTouchTrigger = shouldShowTouchTrigger(
+    touchTrigger,
+    isCoarsePointer,
+    isArmed,
+    hasStrokes
+  );
+  const armedPillActive = isArmed && !hasStrokes;
+  const showCornerPill =
+    enabled && !saving && (showTouchTrigger || armedPillActive);
+
+  useLayoutEffect(() => {
+    if (!showCornerPill) {
+      touchPillMountedRef.current = false;
+      setTouchPillWidth(null);
+      return;
+    }
+    const el = touchPillContentRef.current;
+    if (!el) return;
+    // Use offsetWidth (CSS layout px, unaffected by ancestor transform: scale()
+    // such as WebDeviceFrame's 1.25x zoom) + 2px for the outer 1px left/right border.
+    const nextWidth = Math.ceil(el.offsetWidth) + 2;
+    if (nextWidth > 2) {
+      setTouchPillWidth(nextWidth);
+    }
+    touchPillMountedRef.current = true;
+  }, [armedPillActive, showCornerPill]);
 
   if (!enabled || typeof window === 'undefined') {
     return null;
   }
 
-  const canDraw = shortcutHeld;
-  const hasStrokes = strokes.length > 0;
   const isCompact = viewportWidth < 520;
 
   return (
@@ -1086,54 +1365,94 @@ export function WebFeedbackOverlay({
         zIndex,
         pointerEvents: 'none',
         userSelect: 'none',
+        ...(isArmed
+          ? {
+              WebkitUserSelect: 'none',
+              WebkitTouchCallout: 'none',
+            }
+          : {}),
       }}
     >
       {/* Full-viewport SVG canvas for freehand circles */}
-      <svg
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        style={{
-          position: 'fixed',
-          inset: 0,
-          width: '100vw',
-          height: '100vh',
-          pointerEvents: canDraw ? 'auto' : 'none',
-          cursor: canDraw ? 'crosshair' : 'default',
-          touchAction: 'none',
-        }}
-      >
-        {allStrokes.map((stroke, idx) => {
-          const d = strokeToSvgPath(stroke);
-          return (
-            <g key={idx}>
-              <path
-                d={d}
-                fill="none"
-                stroke="rgba(0, 0, 0, 0.55)"
-                strokeWidth={7}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d={d}
-                fill="none"
-                stroke="#FF2D55"
-                strokeWidth={3.5}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+      {(() => {
+        const targetEl = targetRef?.current ?? null;
+        const targetClipRect =
+          targetEl && allStrokes.length > 0
+            ? targetEl.getBoundingClientRect()
+            : null;
+        const targetClipRadius =
+          targetEl && targetClipRect && typeof window !== 'undefined'
+            ? parseFloat(window.getComputedStyle(targetEl).borderRadius) || 0
+            : 0;
+        return (
+          <svg
+            ref={svgRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              pointerEvents: canDraw ? 'auto' : 'none',
+              cursor: canDraw ? 'crosshair' : 'default',
+              touchAction: 'none',
+            }}
+          >
+            {targetClipRect && (
+              <defs>
+                <clipPath id="c2f-target-clip">
+                  <rect
+                    x={targetClipRect.left}
+                    y={targetClipRect.top}
+                    width={Math.max(0, targetClipRect.width)}
+                    height={Math.max(0, targetClipRect.height)}
+                    rx={targetClipRadius}
+                    ry={targetClipRadius}
+                  />
+                </clipPath>
+              </defs>
+            )}
+            <g clipPath={targetClipRect ? 'url(#c2f-target-clip)' : undefined}>
+              {allStrokes.map((stroke, idx) => {
+                const d = strokeToSvgPath(stroke);
+                return (
+                  <g key={idx}>
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke="rgba(0, 0, 0, 0.55)"
+                      strokeWidth={7}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke="#FF2D55"
+                      strokeWidth={3.5}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </g>
+                );
+              })}
             </g>
-          );
-        })}
-      </svg>
+          </svg>
+        );
+      })()}
 
       {/* Subtle top-center hint pill while holding the shortcut key */}
-      {shortcutHeld && !saving && (
+      {!isArmed && shortcutHeld && !saving && (
         <div
           style={{
             position: 'fixed',
-            top: isCompact ? 12 : 20,
+            top: computeSafeAreaTopCss(
+              isCompact ? 12 : 20,
+              viewportMetrics.topOffset
+            ),
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',
@@ -1174,29 +1493,246 @@ export function WebFeedbackOverlay({
         </div>
       )}
 
+      {/* Floating touch trigger pill — smoothly expands in-place in the corner when armed */}
+      {showCornerPill && (() => {
+        const isLeftAnchored = touchTriggerPosition === 'bottom-left';
+        const shouldAnimate = touchPillMountedRef.current;
+        return (
+          <div
+            data-c2f-corner-pill="true"
+            data-c2f-armed-pill={armedPillActive ? 'true' : undefined}
+            style={{
+              position: 'fixed',
+              bottom: computeSafeAreaBottomCss(bottomOffset + 16),
+              ...(isLeftAnchored ? { left: 16 } : { right: 16 }),
+              width: touchPillWidth !== null ? touchPillWidth : 'auto',
+              minWidth: 44,
+              height: 44,
+              maxWidth: 'calc(100vw - 32px)',
+              overflow: 'hidden',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: isLeftAnchored ? 'flex-start' : 'flex-end',
+              backgroundColor: armedPillActive
+                ? 'rgba(12, 12, 16, 0.95)'
+                : 'rgba(14, 14, 18, 0.92)',
+              color: '#FFFFFF',
+              border: armedPillActive
+                ? '1px solid rgba(255, 45, 85, 0.75)'
+                : '1px solid rgba(255, 255, 255, 0.18)',
+              borderRadius: 999,
+              fontSize: 14,
+              lineHeight: 1.3,
+              fontWeight: 600,
+              letterSpacing: '-0.01em',
+              fontFamily: 'system-ui, -apple-system, sans-serif',
+              boxShadow: armedPillActive
+                ? '0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 45, 85, 0.28)'
+                : '0 10px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 45, 85, 0.2)',
+              backdropFilter: 'blur(14px)',
+              pointerEvents: 'auto',
+              whiteSpace: 'nowrap',
+              boxSizing: 'border-box',
+              transition: shouldAnimate
+                ? 'width 260ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, background-color 200ms ease, box-shadow 200ms ease'
+                : 'none',
+            }}
+          >
+            <style>{`
+              @keyframes c2f-pill-in-right {
+                from { opacity: 0; transform: translateX(6px); }
+                to { opacity: 1; transform: translateX(0); }
+              }
+              @keyframes c2f-pill-in-left {
+                from { opacity: 0; transform: translateX(-6px); }
+                to { opacity: 1; transform: translateX(0); }
+              }
+              @media (prefers-reduced-motion: reduce) {
+                [data-c2f-corner-pill="true"],
+                [data-c2f-corner-pill-dot="true"] { transition: none !important; }
+                [data-c2f-corner-pill-inner="true"] { animation: none !important; }
+              }
+            `}</style>
+            <div
+              ref={touchPillContentRef}
+              onClick={!armedPillActive ? () => setArmed(true) : undefined}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: armedPillActive ? 9 : 8,
+                // Outer pill is 44px tall with 1px border -> 42px inner height (R = 21px).
+                // Indicator wrapper is 16px wide (half = 8px), so paddingLeft = 13px places
+                // both the 14px circle and 9px dot at exact center (21px, 21px) of the left arc.
+                // Cancel button is 32px tall -> (42 - 32) / 2 = 5px concentric right padding.
+                padding: armedPillActive ? '0 5px 0 13px' : '0 16px 0 13px',
+                height: 42,
+                boxSizing: 'border-box',
+                width: 'max-content',
+                whiteSpace: 'nowrap',
+                cursor: armedPillActive ? 'default' : 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              {/* Persistent indicator: morphs smoothly from red ring (idle) into glowing red dot (armed) */}
+              <span
+                aria-hidden="true"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 16,
+                  height: 16,
+                  flexShrink: 0,
+                }}
+              >
+                <span
+                  data-c2f-corner-pill-dot="true"
+                  style={{
+                    display: 'block',
+                    width: armedPillActive ? 9 : 14,
+                    height: armedPillActive ? 9 : 14,
+                    borderRadius: 999,
+                    boxSizing: 'border-box',
+                    backgroundColor: armedPillActive ? '#FF2D55' : 'transparent',
+                    border: armedPillActive
+                      ? '0px solid #FF2D55'
+                      : '2.25px solid #FF2D55',
+                    boxShadow: armedPillActive
+                      ? '0 0 6px #FF2D55, 0 0 14px rgba(255, 45, 85, 0.9), 0 0 24px rgba(255, 45, 85, 0.5)'
+                      : '0 0 8px rgba(255, 45, 85, 0.45), inset 0 0 4px rgba(255, 45, 85, 0.25)',
+                    transition: shouldAnimate
+                      ? 'width 260ms cubic-bezier(0.22, 1, 0.36, 1), height 260ms cubic-bezier(0.22, 1, 0.36, 1), border-width 220ms cubic-bezier(0.22, 1, 0.36, 1), background-color 220ms ease, box-shadow 260ms ease'
+                      : 'none',
+                  }}
+                />
+              </span>
+
+              <div
+                key={armedPillActive ? 'armed' : 'idle'}
+                data-c2f-corner-pill-inner="true"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  animation: shouldAnimate
+                    ? `${isLeftAnchored ? 'c2f-pill-in-left' : 'c2f-pill-in-right'} 200ms cubic-bezier(0.22, 1, 0.36, 1) both`
+                    : undefined,
+                }}
+              >
+                {armedPillActive ? (
+                  <>
+                    <span>Drag to circle</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearAll();
+                      }}
+                      style={{
+                        backgroundColor: 'rgba(255, 255, 255, 0.14)',
+                        color: '#FFFFFF',
+                        border: 'none',
+                        borderRadius: 999,
+                        padding: '0 13px',
+                        height: 32,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: 13,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        WebkitTapHighlightColor: 'transparent',
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    data-c2f-touch-trigger="true"
+                    aria-label="Circle an element to give feedback"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setArmed(true);
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      padding: 0,
+                      backgroundColor: 'transparent',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      fontSize: 14,
+                      fontWeight: 600,
+                      letterSpacing: '-0.01em',
+                      fontFamily: 'inherit',
+                      cursor: 'pointer',
+                      WebkitTapHighlightColor: 'transparent',
+                    }}
+                  >
+                    Circle
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Floating note & save dock once at least one circle is drawn */}
       {hasStrokes && (() => {
-        const dockPadding = isCompact ? 12 : 10;
-        const dockRadiusPx = isCompact ? Math.max(22, frameRadius - 16) : 20;
+        const isLargeViewport = viewportWidth >= 2200;
+        const dockPadding = isCompact ? 12 : 14;
+        const dockRadiusPx = isCompact ? Math.max(22, frameRadius - 16) : 18;
         const dockRadius = `${dockRadiusPx}px`;
         const innerRadius = isCompact
           ? `${Math.max(8, dockRadiusPx - dockPadding)}px`
           : '10px';
+        const actionMinHeight = isCoarsePointer ? 44 : 36;
+        const dockBottomPx =
+          bottomOffset > 0
+            ? bottomOffset + (isCompact ? 12 : 14)
+            : isCompact
+              ? 16
+              : 22;
+        const dockMorphFromCorner = !dockAtTop && isArmed;
+        const dockOrigin = dockMorphFromCorner
+          ? touchTriggerPosition === 'bottom-left'
+            ? 'left bottom'
+            : 'right bottom'
+          : dockAtTop
+            ? 'center top'
+            : 'center bottom';
         return (
         <div
+          data-c2f-note-dock="true"
           style={{
             position: 'fixed',
             ...(dockAtTop
-              ? { top: isCompact ? 16 : 20 }
+              ? {
+                  top: computeSafeAreaTopCss(
+                    isCompact ? 16 : 20,
+                    viewportMetrics.topOffset
+                  ),
+                }
               : {
-                  bottom: bottomOffset + (isCompact ? 16 : 22),
+                  bottom: computeSafeAreaBottomCss(
+                    dockBottomPx,
+                    viewportMetrics.keyboardInset
+                  ),
                 }),
             left: '50%',
             transform: 'translateX(-50%)',
+            transformOrigin: dockOrigin,
+            animation: dockMorphFromCorner
+              ? 'c2f-dock-morph-from-pill 260ms cubic-bezier(0.22, 1, 0.36, 1) both'
+              : 'c2f-dock-fade-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both',
             display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: isCompact ? 8 : 10,
+            flexDirection: 'column',
+            alignItems: 'stretch',
+            gap: isCompact ? 10 : 12,
             backgroundColor: 'rgba(14, 14, 18, 0.96)',
             border: '1px solid rgba(255, 255, 255, 0.2)',
             borderRadius: dockRadius,
@@ -1208,18 +1744,44 @@ export function WebFeedbackOverlay({
             fontFamily: 'system-ui, -apple-system, sans-serif',
             width: isCompact
               ? 'calc(100vw - 32px)'
-              : 'min(660px, calc(100vw - 32px))',
+              : `min(${isLargeViewport ? 680 : 620}px, calc(100vw - 32px))`,
             boxSizing: 'border-box',
           }}
         >
+          <style>{`
+            [data-c2f-note-input="true"]::-webkit-scrollbar{display:none;width:0;height:0}
+            @keyframes c2f-dock-morph-from-pill {
+              0% {
+                opacity: 0;
+                transform: translateX(-50%) translateY(6px) scale(0.84, 0.52);
+              }
+              100% {
+                opacity: 1;
+                transform: translateX(-50%) translateY(0) scale(1, 1);
+              }
+            }
+            @keyframes c2f-dock-fade-in {
+              0% {
+                opacity: 0;
+                transform: translateX(-50%) translateY(6px) scale(0.96);
+              }
+              100% {
+                opacity: 1;
+                transform: translateX(-50%) translateY(0) scale(1);
+              }
+            }
+            @media (prefers-reduced-motion: reduce) {
+              [data-c2f-note-dock="true"] { animation: none !important; }
+            }
+          `}</style>
           <textarea
             ref={noteInputRef}
+            data-c2f-note-input="true"
             rows={1}
             value={note}
             onChange={(e) => {
               setNote(e.target.value);
-              e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
+              resizeNoteInput(e.target);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -1230,22 +1792,22 @@ export function WebFeedbackOverlay({
                 clearAll();
               }
             }}
-            placeholder="What should change? (Shift+Enter for new line)"
+            placeholder="What should change?"
             disabled={saving}
             style={{
-              flex: isCompact ? '1 1 100%' : '1 1 260px',
+              width: '100%',
               minWidth: 0,
-              backgroundColor: 'rgba(255, 255, 255, 0.09)',
+              backgroundColor: 'rgba(255, 255, 255, 0.08)',
               color: '#FFFFFF',
-              border: '1px solid rgba(255, 255, 255, 0.18)',
+              border: '1px solid rgba(255, 255, 255, 0.14)',
               borderRadius: innerRadius,
-              padding: isCompact ? '10px 14px' : '10px 14px',
-              fontSize: isCompact ? 14 : 15,
-              lineHeight: 1.4,
+              padding: isCompact ? '10px 12px' : '11px 14px',
+              fontSize: isCompact || isCoarsePointer ? 16 : 15,
+              lineHeight: 1.45,
               fontFamily: 'inherit',
               resize: 'none',
-              overflowY: 'auto',
-              maxHeight: 120,
+              overflowY: 'hidden',
+              scrollbarWidth: 'none',
               outline: 'none',
               boxSizing: 'border-box',
             }}
@@ -1254,27 +1816,59 @@ export function WebFeedbackOverlay({
             style={{
               display: 'flex',
               alignItems: 'center',
-              justifyContent: isCompact ? 'flex-end' : 'flex-start',
-              width: isCompact ? '100%' : 'auto',
-              gap: 6,
-              marginLeft: 'auto',
-              flexShrink: 0,
+              justifyContent: isCompact ? 'flex-end' : 'space-between',
+              width: '100%',
+              gap: 12,
             }}
           >
+            {!isCompact && !isCoarsePointer && (
+              <span
+                style={{
+                  fontSize: 12.5,
+                  color: 'rgba(255, 255, 255, 0.45)',
+                  paddingLeft: 2,
+                  whiteSpace: 'nowrap',
+                  userSelect: 'none',
+                }}
+              >
+                Enter to save · Shift+Enter for new line
+              </span>
+            )}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                marginLeft: 'auto',
+                flexShrink: 0,
+              }}
+            >
             <button
               type="button"
-              onClick={() => setStrokes((prev) => prev.slice(0, -1))}
+              onClick={() => {
+                if (strokes.length <= 1) {
+                  clearAll();
+                } else {
+                  setStrokes((prev) => prev.slice(0, -1));
+                }
+              }}
               disabled={saving}
               style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                minHeight: actionMinHeight,
                 backgroundColor: 'rgba(255, 255, 255, 0.1)',
                 color: '#F4F4F5',
                 border: 'none',
                 borderRadius: innerRadius,
-                padding: isCompact ? '8px 14px' : '10px 15px',
+                padding: isCompact ? '8px 14px' : '8px 16px',
                 fontSize: isCompact ? 13 : 14,
+                lineHeight: 1.2,
                 fontWeight: 600,
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
+                boxSizing: 'border-box',
               }}
             >
               Undo
@@ -1284,15 +1878,21 @@ export function WebFeedbackOverlay({
               onClick={clearAll}
               disabled={saving}
               style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                minHeight: actionMinHeight,
                 backgroundColor: 'rgba(255, 255, 255, 0.1)',
                 color: '#F4F4F5',
                 border: 'none',
                 borderRadius: innerRadius,
-                padding: isCompact ? '8px 14px' : '10px 15px',
+                padding: isCompact ? '8px 14px' : '8px 16px',
                 fontSize: isCompact ? 13 : 14,
+                lineHeight: 1.2,
                 fontWeight: 600,
                 cursor: 'pointer',
                 whiteSpace: 'nowrap',
+                boxSizing: 'border-box',
               }}
             >
               Cancel
@@ -1302,20 +1902,27 @@ export function WebFeedbackOverlay({
               onClick={() => void handleSave()}
               disabled={saving}
               style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                minHeight: actionMinHeight,
                 backgroundColor: '#FF2D55',
                 color: '#FFFFFF',
                 border: 'none',
                 borderRadius: innerRadius,
-                padding: isCompact ? '8px 16px' : '10px 18px',
+                padding: isCompact ? '8px 16px' : '8px 18px',
                 fontSize: isCompact ? 13 : 14,
+                lineHeight: 1.2,
                 fontWeight: 700,
                 cursor: saving ? 'wait' : 'pointer',
                 opacity: saving ? 0.7 : 1,
                 whiteSpace: 'nowrap',
+                boxSizing: 'border-box',
               }}
             >
               {saving ? 'Saving…' : 'Save'}
             </button>
+            </div>
           </div>
         </div>
         );
@@ -1326,10 +1933,12 @@ export function WebFeedbackOverlay({
         <div
           style={{
             position: 'fixed',
-            bottom:
+            bottom: computeSafeAreaBottomCss(
               hasStrokes && !dockAtTop
-                ? bottomOffset + (isCompact ? 124 : 104)
+                ? bottomOffset + (isCompact ? 124 : 118)
                 : bottomOffset + 26,
+              viewportMetrics.keyboardInset
+            ),
             left: '50%',
             transform: 'translateX(-50%)',
             display: 'flex',

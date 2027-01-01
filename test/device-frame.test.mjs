@@ -11,10 +11,34 @@ import {
   SWITCHER_REVEAL_EDGE_PX,
   computeSwitcherPresentation,
   computeSwitcherVisible,
+  isMobileViewportForDeviceFrame,
   isPointerNearSwitcherZone,
 } from '../src/deviceFrameVisibility.ts';
 
 describe('WebDeviceFrame switcher visibility helpers', () => {
+  it('hides the device-frame switcher on mobile viewports and touch tablets', () => {
+    assert.equal(
+      isMobileViewportForDeviceFrame({ viewportWidth: 412, isCoarsePointer: true }),
+      true
+    );
+    assert.equal(
+      isMobileViewportForDeviceFrame({ viewportWidth: 412, isCoarsePointer: false }),
+      true
+    );
+    assert.equal(
+      isMobileViewportForDeviceFrame({ viewportWidth: 820, isCoarsePointer: true }),
+      true
+    );
+    assert.equal(
+      isMobileViewportForDeviceFrame({ viewportWidth: 820, isCoarsePointer: false }),
+      false
+    );
+    assert.equal(
+      isMobileViewportForDeviceFrame({ viewportWidth: 1440, isCoarsePointer: false }),
+      false
+    );
+  });
+
   it('keeps the switcher visible by default on short pages and near the top in Full mode', () => {
     assert.equal(
       computeSwitcherVisible({

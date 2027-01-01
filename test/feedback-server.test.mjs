@@ -6,7 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildDevEnv } from '../scripts/dev-web-feedback.mjs';
+import {
+  buildDevEnv,
+  buildWindowsShellCommand,
+} from '../scripts/dev-web-feedback.mjs';
 import {
   buildAgentPrompt,
   buildFeedbackEndpoint,
@@ -1153,5 +1156,23 @@ describe('built package exports', () => {
     assert.ok(distEsm.includes('import.meta.env.PROD'));
     assert.ok(distEsm.includes('import.meta.env.MODE'));
     assert.ok(distEsm.includes('process.env.NODE_ENV'));
+  });
+});
+
+describe('buildWindowsShellCommand', () => {
+  it('quotes arguments containing spaces or cmd metacharacters cleanly', () => {
+    assert.equal(
+      buildWindowsShellCommand('npm', ['run', 'dev']),
+      'npm run dev'
+    );
+    assert.equal(
+      buildWindowsShellCommand('C:\\Program Files\\nodejs\\npx.cmd', [
+        'vite',
+        '--config',
+        'my config.ts',
+        '--title=a&b',
+      ]),
+      '"C:\\Program Files\\nodejs\\npx.cmd" vite --config "my config.ts" "--title=a&b"'
+    );
   });
 });

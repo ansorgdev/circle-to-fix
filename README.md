@@ -69,8 +69,8 @@ npx circle-to-fix
 ```
 
 In your browser:
-1. Hold **Shift** and drag to circle what needs changing (draw multiple strokes if needed).
-2. Type a short note in the floating bar and press **Enter** (`Esc` cancels, **Undo** removes the last stroke).
+1. Hold **Shift** and drag to circle what needs changing — or on phones/tablets, tap the floating **Circle** button and drag with your finger (draw multiple strokes if needed).
+2. Type a short note in the floating bar and press **Enter** / tap **Save** (`Esc` or **Cancel** disarms, **Undo** removes the last stroke).
 3. Your annotated PNG and JSON metadata are saved to `.feedback/` and sent straight to your T3 Code thread (or copied to your clipboard).
 
 ---
@@ -151,8 +151,12 @@ The command receives these environment variables:
 | `copyPromptOnSave` | `boolean` | `true` | Copy the agent prompt to the clipboard after saving to `endpoint` (shows a fallback **Copy prompt** button if the browser blocks automatic clipboard writes; ignored when `onCapture` is used or when forwarded to T3 Code). |
 | `enabled` | `boolean` | Dev mode only (`__DEV__` / `NODE_ENV !== 'production'`) | Override whether the overlay is active. |
 | `zIndex` | `number` | `99999` | Override the overlay container's CSS `z-index`. |
-| `bottomOffset` | `number` | `undefined` | Bottom offset in px for the floating note dock and toast (useful when host UI sits at the bottom edge). |
+| `bottomOffset` | `number` | `undefined` | Bottom offset in px for the floating note dock, touch trigger, and toast (useful when host UI sits at the bottom edge). |
 | `compositeIframes` | `boolean` | `false` | Capture visible same-origin iframes in their own viewport and composite them (with rounded-corner clipping) into the outer screenshot underneath the red annotations. |
+| `touchTrigger` | `'auto' \| 'always' \| 'never'` | `'auto'` | Controls the floating **Circle** button for keyboardless/touchscreen devices. `'auto'` renders it only on coarse-pointer (`(pointer: coarse)`) devices so desktop sees zero extra chrome; `'always'` always shows it; `'never'` hides it (pair with `active` / `onActiveChange` for a custom button). |
+| `touchTriggerPosition` | `'bottom-right' \| 'bottom-left'` | `'bottom-right'` | Corner placement for the floating touch trigger button (automatically respects `bottomOffset` and `env(safe-area-inset-bottom)`). |
+| `active` | `boolean` | `undefined` | Optional controlled "circle mode" state. When `true`, dragging draws circles without holding `shortcutKey` and locks page scrolling / pull-to-refresh until disarmed. |
+| `onActiveChange` | `(active: boolean) => void` | `undefined` | Called when circle mode is armed or disarmed via the touch trigger, Cancel, Escape, Undo of the last stroke, device-frame clear, or after Save completes. |
 
 ### `WebDeviceFrame`
 

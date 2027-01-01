@@ -45,6 +45,10 @@ export interface ElementLike {
   innerText?: string;
   textContent?: string | null;
   style?: StyleDeclarationLike;
+  offsetWidth?: number;
+  offsetHeight?: number;
+  contentDocument?: DocumentLike | null;
+  contentWindow?: WindowLike | null;
   getAttribute(name: string): string | null;
   getBoundingClientRect(): RectLike;
   closest?(selector: string): ElementLike | null;
@@ -71,6 +75,76 @@ export interface DocumentLike {
 export interface WindowLike {
   getComputedStyle(el: ElementLike): StyleDeclarationLike;
   matchMedia?(query: string): { matches: boolean };
+  location?: { origin?: string; href?: string };
+}
+
+export interface CollectContextOptions {
+  pierceIframes?: boolean;
+}
+
+const DEFAULT_BROWSER_SERIF_FONTS = new Set([
+  'times new roman',
+  'times',
+  'serif',
+]);
+
+function normalizePrimaryFont(fontFamily: string | undefined): string | null {
+  if (!fontFamily) return null;
+  const primary = fontFamily.split(',')[0]?.replace(/["']/g, '').trim();
+  return primary || null;
+}
+
+interface PiercedIframeTarget {
+  doc: DocumentLike;
+  win: WindowLike;
+  rect: RectLike;
+  scaleX: number;
+  scaleY: number;
+}
+
+function getAccessibleIframeTarget(
+  el: ElementLike,
+  outerWin: WindowLike | null
+): PiercedIframeTarget | null {
+  if (el.tagName.toUpperCase() !== 'IFRAME') return null;
+  try {
+    const contentDoc = el.contentDocument;
+    const contentWin = el.contentWindow;
+    if (
+      !contentDoc ||
+      !contentWin ||
+      typeof contentDoc.elementsFromPoint !== 'function'
+    ) {
+      return null;
+    }
+    const outerOrigin = outerWin?.location?.origin;
+    const innerOrigin = contentWin.location?.origin;
+    if (outerOrigin && innerOrigin && outerOrigin !== innerOrigin) {
+      return null;
+    }
+    if (contentWin.location?.href === 'about:blank') {
+      return null;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const offsetW =
+      typeof el.offsetWidth === 'number' && el.offsetWidth > 0
+        ? el.offsetWidth
+        : rect.width;
+    const offsetH =
+      typeof el.offsetHeight === 'number' && el.offsetHeight > 0
+        ? el.offsetHeight
+        : rect.height;
+    return {
+      doc: contentDoc,
+      win: contentWin,
+      rect,
+      scaleX: rect.width / offsetW,
+      scaleY: rect.height / offsetH,
+    };
+  } catch {
+    return null;
+  }
 }
 
 interface ReactFiberLike {
@@ -469,9 +543,41 @@ export function collectDesignContext(
   doc: DocumentLike | null =
     typeof document !== 'undefined' ? (document as unknown as DocumentLike) : null,
   win: WindowLike | null =
-    typeof window !== 'undefined' ? (window as unknown as WindowLike) : null
+    typeof window !== 'undefined' ? (window as unknown as WindowLike) : null,
+  options?: CollectContextOptions
 ): FeedbackDesignContext | null {
   if (!doc || !win) return null;
+
+  // When outer feedback is capturing a same-origin iframe (e.g. WebDeviceFrame),
+  // delegate design context collection to the framed document if the circle center lands inside it.
+  if (options?.pierceIframes && typeof doc.elementsFromPoint === 'function') {
+    try {
+      const cx = bounds.x + bounds.width / 2;
+      const cy = bounds.y + bounds.height / 2;
+      const stack = Array.from(doc.elementsFromPoint(cx, cy));
+      for (const candidate of stack) {
+        if (!isElementLike(candidate) || isFeedbackIgnored(candidate)) continue;
+        const iframeTarget = getAccessibleIframeTarget(candidate, win);
+        if (iframeTarget) {
+          const innerBounds: FeedbackBounds = {
+            x: (bounds.x - iframeTarget.rect.left) / iframeTarget.scaleX,
+            y: (bounds.y - iframeTarget.rect.top) / iframeTarget.scaleY,
+            width: bounds.width / iframeTarget.scaleX,
+            height: bounds.height / iframeTarget.scaleY,
+          };
+          const innerCtx = collectDesignContext(
+            innerBounds,
+            iframeTarget.doc,
+            iframeTarget.win
+          );
+          if (innerCtx) return innerCtx;
+        }
+        break;
+      }
+    } catch {
+      // fall through to outer document
+    }
+  }
 
   const page: Record<string, string> = {};
   try {
@@ -479,10 +585,37 @@ export function collectDesignContext(
       const bodyStyle = win.getComputedStyle(doc.body);
       if (bodyStyle.backgroundColor) page.backgroundColor = bodyStyle.backgroundColor;
       if (bodyStyle.color) page.color = bodyStyle.color;
-      if (bodyStyle.fontFamily) {
-        page.fontFamily =
-          bodyStyle.fontFamily.split(',')[0]?.replace(/["']/g, '') ??
-          bodyStyle.fontFamily;
+      let resolvedFont = normalizePrimaryFont(bodyStyle.fontFamily);
+      // If <body> inherits the browser default serif (e.g. "Times New Roman") while the
+      // app sets its font on a root container, prefer the font at the circled area.
+      if (
+        resolvedFont &&
+        DEFAULT_BROWSER_SERIF_FONTS.has(resolvedFont.toLowerCase()) &&
+        typeof doc.elementsFromPoint === 'function'
+      ) {
+        const cx = bounds.x + bounds.width / 2;
+        const cy = bounds.y + bounds.height / 2;
+        const centerEl = Array.from(doc.elementsFromPoint(cx, cy)).find(
+          (el): el is ElementLike =>
+            isElementLike(el) &&
+            !isFeedbackIgnored(el) &&
+            el !== doc.body &&
+            el !== doc.documentElement
+        );
+        if (centerEl) {
+          const centerFont = normalizePrimaryFont(
+            win.getComputedStyle(centerEl).fontFamily
+          );
+          if (
+            centerFont &&
+            !DEFAULT_BROWSER_SERIF_FONTS.has(centerFont.toLowerCase())
+          ) {
+            resolvedFont = centerFont;
+          }
+        }
+      }
+      if (resolvedFont) {
+        page.fontFamily = resolvedFont;
       }
       if (bodyStyle.fontSize) page.fontSize = bodyStyle.fontSize;
     }
@@ -570,13 +703,61 @@ export function collectElementsInBounds(
   doc: DocumentLike | null =
     typeof document !== 'undefined' ? (document as unknown as DocumentLike) : null,
   win: WindowLike | null =
-    typeof window !== 'undefined' ? (window as unknown as WindowLike) : null
+    typeof window !== 'undefined' ? (window as unknown as WindowLike) : null,
+  options?: CollectContextOptions
 ): FeedbackElementSummary[] {
   if (!doc || typeof doc.elementsFromPoint !== 'function') return [];
 
   const results: FeedbackElementSummary[] = [];
   const seen = new Set<ElementLike>();
-  let fallbackContainer: ElementLike | null = null;
+  let fallback: {
+    el: ElementLike;
+    doc: DocumentLike;
+    win: WindowLike | null;
+    transform: PiercedIframeTarget | null;
+  } | null = null;
+
+  const recordElement = (
+    el: ElementLike,
+    targetDoc: DocumentLike,
+    targetWin: WindowLike | null,
+    iframeTransform: PiercedIframeTarget | null
+  ): boolean => {
+    if (isFeedbackIgnored(el)) return false;
+    if (el === targetDoc.body || el === targetDoc.documentElement) return false;
+    if (!fallback) {
+      fallback = {
+        el,
+        doc: targetDoc,
+        win: targetWin,
+        transform: iframeTransform,
+      };
+    }
+    if (seen.has(el)) return false;
+
+    const ariaLabel = el.getAttribute('aria-label');
+    const role = el.getAttribute('role');
+    const testId = el.getAttribute('data-testid');
+    const rawText = (el.innerText ?? el.textContent ?? '').trim().replace(/\s+/g, ' ');
+    const text = rawText.length > 0 && rawText.length <= 80 ? rawText : null;
+    const hasComponent = Boolean(getReactComponentInfo(el));
+
+    if (!ariaLabel && !role && !testId && !text && !hasComponent) return false;
+
+    seen.add(el);
+    const summary = summarizeElement(el, targetDoc, targetWin);
+    if (iframeTransform) {
+      const innerRect = el.getBoundingClientRect();
+      summary.rect = {
+        x: Math.round(iframeTransform.rect.left + innerRect.left * iframeTransform.scaleX),
+        y: Math.round(iframeTransform.rect.top + innerRect.top * iframeTransform.scaleY),
+        width: Math.round(innerRect.width * iframeTransform.scaleX),
+        height: Math.round(innerRect.height * iframeTransform.scaleY),
+      };
+    }
+    results.push(summary);
+    return results.length >= 8;
+  };
 
   const cols = 3;
   const rows = 3;
@@ -588,28 +769,58 @@ export function collectElementsInBounds(
       for (const el of stack) {
         if (!isElementLike(el)) continue;
         if (isFeedbackIgnored(el)) continue;
-        if (el === doc.body || el === doc.documentElement) continue;
-        if (!fallbackContainer) fallbackContainer = el;
-        if (seen.has(el)) continue;
 
-        const ariaLabel = el.getAttribute('aria-label');
-        const role = el.getAttribute('role');
-        const testId = el.getAttribute('data-testid');
-        const rawText = (el.innerText ?? el.textContent ?? '').trim().replace(/\s+/g, ' ');
-        const text = rawText.length > 0 && rawText.length <= 80 ? rawText : null;
-        const hasComponent = Boolean(getReactComponentInfo(el));
+        if (options?.pierceIframes) {
+          const iframeTarget = getAccessibleIframeTarget(el, win);
+          if (iframeTarget) {
+            const innerX = (px - iframeTarget.rect.left) / iframeTarget.scaleX;
+            const innerY = (py - iframeTarget.rect.top) / iframeTarget.scaleY;
+            const innerStack = Array.from(
+              iframeTarget.doc.elementsFromPoint!(innerX, innerY)
+            );
+            let matchedInner = false;
+            for (const innerEl of innerStack) {
+              if (!isElementLike(innerEl)) continue;
+              const prevCount = results.length;
+              const full = recordElement(
+                innerEl,
+                iframeTarget.doc,
+                iframeTarget.win,
+                iframeTarget
+              );
+              if (results.length > prevCount) matchedInner = true;
+              if (full) return results;
+            }
+            if (matchedInner) break;
+            continue;
+          }
+        }
 
-        if (!ariaLabel && !role && !testId && !text && !hasComponent) continue;
-
-        seen.add(el);
-        results.push(summarizeElement(el, doc, win));
-        if (results.length >= 8) return results;
+        if (recordElement(el, doc, win, null)) {
+          return results;
+        }
       }
     }
   }
 
-  if (results.length === 0 && fallbackContainer) {
-    results.push(summarizeElement(fallbackContainer, doc, win));
+  if (results.length === 0 && fallback !== null) {
+    const fb = fallback as {
+      el: ElementLike;
+      doc: DocumentLike;
+      win: WindowLike | null;
+      transform: PiercedIframeTarget | null;
+    };
+    const summary = summarizeElement(fb.el, fb.doc, fb.win);
+    if (fb.transform) {
+      const innerRect = fb.el.getBoundingClientRect();
+      summary.rect = {
+        x: Math.round(fb.transform.rect.left + innerRect.left * fb.transform.scaleX),
+        y: Math.round(fb.transform.rect.top + innerRect.top * fb.transform.scaleY),
+        width: Math.round(innerRect.width * fb.transform.scaleX),
+        height: Math.round(innerRect.height * fb.transform.scaleY),
+      };
+    }
+    results.push(summary);
   }
   return results;
 }
