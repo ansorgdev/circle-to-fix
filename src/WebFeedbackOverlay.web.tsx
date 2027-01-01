@@ -193,11 +193,58 @@ async function captureAnnotatedPng(strokes: Stroke[]): Promise<string> {
   return canvas.toDataURL('image/png');
 }
 
+function buildFallbackAgentPrompt(
+  result: { id?: string; imageFile?: string | null; metaFile?: string | null },
+  payload: FeedbackCapturePayload
+): string {
+  const id = result.id ?? 'latest';
+  const metaFile = result.metaFile ?? '.feedback/latest.json';
+  const lines = [
+    payload.note
+      ? `UI feedback #${id}: "${payload.note}"`
+      : `UI feedback #${id}: Fix the circled UI issue.`,
+    result.imageFile
+      ? `Inspect annotated screenshot ${result.imageFile} and metadata ${metaFile}, then fix the circled issue.`
+      : `Inspect metadata ${metaFile}, then fix the circled issue.`,
+  ];
+
+  const hints = payload.elementsUnderCircle.slice(0, 3).map((el) => {
+    const attrs: string[] = [];
+    if (el.testId) attrs.push(`data-testid="${el.testId}"`);
+    if (el.ariaLabel) attrs.push(`aria-label="${el.ariaLabel}"`);
+    if (el.role) attrs.push(`role="${el.role}"`);
+    const head = attrs.length > 0 ? `<${el.tag} ${attrs.join(' ')}>` : `<${el.tag}>`;
+    if (el.text) {
+      const clipped = el.text.length > 48 ? `${el.text.slice(0, 47)}…` : el.text;
+      return `${head} "${clipped}"`;
+    }
+    return head;
+  });
+  if (hints.length > 0) {
+    lines.push(`Circled elements: ${hints.join('; ')}`);
+  }
+
+  return lines.join('\n');
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function WebFeedbackOverlay({
   endpoint = DEFAULT_FEEDBACK_ENDPOINT,
   shortcutKey = 'Shift',
   getAppState,
   onCapture,
+  copyPromptOnSave = true,
   enabled = isDevEnvironment(),
 }: WebFeedbackOverlayProps = {}) {
   const [shortcutHeld, setShortcutHeld] = useState(false);
@@ -404,18 +451,47 @@ export function WebFeedbackOverlay({
         ok: boolean;
         id?: string;
         imageFile?: string | null;
+        metaFile?: string | null;
+        agentPrompt?: string;
+        forwardedToT3?: boolean;
       };
       if (!result.ok) {
         throw new Error('Feedback server rejected payload');
       }
 
+      const idLabel = `#${result.id ?? '?'}`;
+      let copiedPrompt = false;
+      if (copyPromptOnSave && !result.forwardedToT3) {
+        const promptToCopy =
+          typeof result.agentPrompt === 'string' && result.agentPrompt.trim()
+            ? result.agentPrompt
+            : buildFallbackAgentPrompt(result, payload);
+        copiedPrompt = await copyTextToClipboard(promptToCopy);
+      }
+
       clearAll();
-      showToast(
-        'ok',
-        captureError
-          ? `Saved #${result.id ?? '?'} to .feedback/ (metadata only — screenshot failed)`
-          : `Saved #${result.id ?? '?'} to .feedback/`
-      );
+      if (result.forwardedToT3) {
+        showToast(
+          'ok',
+          captureError
+            ? `Sent ${idLabel} to T3 Code (metadata only)`
+            : `Sent ${idLabel} to T3 Code`
+        );
+      } else if (copiedPrompt) {
+        showToast(
+          'ok',
+          captureError
+            ? `Saved ${idLabel} · copied prompt (metadata only)`
+            : `Saved ${idLabel} · copied prompt`
+        );
+      } else {
+        showToast(
+          'ok',
+          captureError
+            ? `Saved ${idLabel} to .feedback/ (metadata only — screenshot failed)`
+            : `Saved ${idLabel} to .feedback/`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save';
       showToast(
@@ -427,7 +503,7 @@ export function WebFeedbackOverlay({
     } finally {
       setSaving(false);
     }
-  }, [clearAll, endpoint, getAppState, note, onCapture, saving, showToast, strokes]);
+  }, [clearAll, copyPromptOnSave, endpoint, getAppState, note, onCapture, saving, showToast, strokes]);
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),

@@ -61,6 +61,12 @@ export interface WebFeedbackOverlayProps {
    * Useful for serverless demos or forwarding captures to custom tools (Slack, Linear, etc.).
    */
   onCapture?: (payload: FeedbackCapturePayload) => void | Promise<void>;
+  /**
+   * Copy the agent prompt to the clipboard after saving to `endpoint`.
+   * Defaults to `true` (safe no-op if the Clipboard API is unavailable or blocked).
+   * Ignored when `onCapture` is provided.
+   */
+  copyPromptOnSave?: boolean;
   /** Override whether the overlay is active. Defaults to development mode only. */
   enabled?: boolean;
 }

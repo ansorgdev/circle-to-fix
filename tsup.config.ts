@@ -10,6 +10,9 @@ export default defineConfig({
   clean: true,
   sourcemap: true,
   external: ['react', 'modern-screenshot'],
+  banner: {
+    js: '"use client";',
+  },
   outExtension({ format }) {
     return {
       js: format === 'esm' ? '.mjs' : '.cjs',
