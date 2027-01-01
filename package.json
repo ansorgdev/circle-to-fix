@@ -1,6 +1,6 @@
 {
   "name": "circle-to-fix",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Hold Shift, circle any UI element, type a note, and hand your AI coding agent an annotated PNG + DOM metadata.",
   "author": "ansorgdev",
   "license": "MIT",
