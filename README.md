@@ -82,10 +82,10 @@ In your browser:
 ### 1. Install optional native peer dependencies
 
 ```bash
-npx expo install react-native-svg react-native-view-shot
+npx expo install react-native-svg react-native-view-shot react-native-gesture-handler
 ```
 
-> **Note:** `react-native-view-shot` includes native code — rebuild your Expo dev client (`npx expo run:ios` / `npx expo run:android` or EAS dev build) after installing it.
+> **Note:** `react-native-view-shot` includes native code — rebuild your Expo dev client (`npx expo run:ios` / `npx expo run:android` or EAS dev build) after installing it. `react-native-gesture-handler` is optional (the overlay falls back to React Native's `PanResponder` if absent), but recommended if your app already uses `GestureDetector` / `GestureHandlerRootView` so circle-drawing gestures win against host pan/swipe handlers.
 
 ### 2. Mount `<WebFeedbackOverlay />` at your app root
 
@@ -116,7 +116,7 @@ When testing on a physical phone, bind the receiver to your LAN interface and po
 npx circle-to-fix --host 0.0.0.0 --t3-thread <threadId>
 ```
 
-Tap the floating **Circle** pill in your app, drag with your finger to draw one or more red circles, type a note, and tap **Save** — the overlay hides its chrome for the capture frame, screenshots the app with the red strokes burned in, and POSTs the PNG + metadata (circle bounds, screen size, platform, and `getAppState()`) to the same local receiver.
+Tap the floating **Circle** pill in your app (drag it anywhere along the screen if it covers something you want to circle; while armed it collapses to a compact **✕** cancel chip), drag with your finger to draw one or more red circles, type a note, and tap **Save** — the overlay hides its chrome for the capture frame, screenshots the app with the red strokes burned in, and POSTs the PNG + metadata (circle bounds, screen size, platform, and `getAppState()`) to the same local receiver.
 
 ---
 

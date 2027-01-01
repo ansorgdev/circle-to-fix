@@ -7,17 +7,31 @@ import React, {
 } from 'react';
 import {
   DEFAULT_NATIVE_FEEDBACK_ENDPOINT,
+  NativePoint,
   NativeScreenMetrics,
+  NativeSize,
   NativeStroke,
+  PILL_ARMED_SIZE,
+  PILL_DRAG_SLOP_PX,
+  PILL_HEIGHT,
+  PILL_IDLE_DEFAULT_WIDTH,
+  RNGHGestureBuilderLike,
+  appendStrokePoint,
+  buildNativeDrawPanGesture,
   buildNativeFeedbackPayload,
+  buildNativePillGesture,
+  clampPillPosition,
+  computeDefaultPillPosition,
   computeNativeDockBottomOffset,
+  extractGesturePoint,
+  finalizeNativeStroke,
   readNativeEnvEndpoint,
   readNativeEnvToken,
+  repositionPillForSizeChange,
   strokeToSvgPath,
 } from './nativeOverlay';
 import {
   TOUCH_MIN_STROKE_DISTANCE_PX,
-  isSignificantStroke,
   shouldShowTouchTrigger,
 } from './touchOverlay';
 import { WebFeedbackOverlayProps, isDevEnvironment } from './types';
@@ -105,8 +119,18 @@ interface ResolvedSvgModule {
   G?: React.ComponentType<Record<string, unknown>>;
 }
 
+interface ResolvedGestureHandlerModule {
+  Gesture: RNGHGestureBuilderLike;
+  GestureDetector: React.ComponentType<{
+    gesture: unknown;
+    children?: React.ReactNode;
+  }>;
+}
+
 let cachedRN: ReactNativeModule | null = null;
 let cachedSvg: ResolvedSvgModule | null = null;
+let cachedRNGH: ResolvedGestureHandlerModule | null = null;
+let rnghLoadAttempted = false;
 
 async function loadReactNative(): Promise<ReactNativeModule | null> {
   if (cachedRN) return cachedRN;
@@ -143,6 +167,42 @@ async function loadReactNativeSvg(): Promise<ResolvedSvgModule | null> {
     }
   } catch {
     // react-native-svg not installed
+  }
+  return null;
+}
+
+async function loadGestureHandler(): Promise<ResolvedGestureHandlerModule | null> {
+  if (cachedRNGH) return cachedRNGH;
+  if (rnghLoadAttempted) return null;
+  rnghLoadAttempted = true;
+  try {
+    // @ts-expect-error -- optional peer dependency resolved at runtime in React Native
+    const mod = (await import('react-native-gesture-handler')) as
+      | {
+          Gesture?: RNGHGestureBuilderLike;
+          GestureDetector?: ResolvedGestureHandlerModule['GestureDetector'];
+          default?: {
+            Gesture?: RNGHGestureBuilderLike;
+            GestureDetector?: ResolvedGestureHandlerModule['GestureDetector'];
+          };
+        }
+      | null
+      | undefined;
+    const resolved = mod?.Gesture ? mod : mod?.default;
+    if (
+      resolved?.Gesture &&
+      typeof resolved.Gesture.Pan === 'function' &&
+      typeof resolved.Gesture.Tap === 'function' &&
+      resolved.GestureDetector
+    ) {
+      cachedRNGH = {
+        Gesture: resolved.Gesture,
+        GestureDetector: resolved.GestureDetector,
+      };
+      return cachedRNGH;
+    }
+  } catch {
+    // react-native-gesture-handler not installed — fall back to PanResponder
   }
   return null;
 }
@@ -220,6 +280,9 @@ function NativeFeedbackOverlayInner({
   const [svgMod, setSvgMod] = useState<ResolvedSvgModule | null>(
     () => cachedSvg
   );
+  const [rnghMod, setRnghMod] = useState<ResolvedGestureHandlerModule | null>(
+    () => cachedRNGH
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -243,10 +306,17 @@ function NativeFeedbackOverlayInner({
         }
       });
     }
+    if (!rnghMod && !rnghLoadAttempted) {
+      void loadGestureHandler().then((mod) => {
+        if (!cancelled && mod) {
+          setRnghMod(mod);
+        }
+      });
+    }
     return () => {
       cancelled = true;
     };
-  }, [rn, svgMod]);
+  }, [rn, svgMod, rnghMod]);
 
   const [screen, setScreen] = useState<NativeScreenMetrics>(() => {
     if (!rn) return { width: 390, height: 844, scale: 2 };
@@ -264,6 +334,10 @@ function NativeFeedbackOverlayInner({
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [pillPosition, setPillPosition] = useState<NativePoint | null>(null);
+  const [idlePillWidth, setIdlePillWidth] = useState<number>(
+    PILL_IDLE_DEFAULT_WIDTH
+  );
   const [toast, setToast] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -271,16 +345,72 @@ function NativeFeedbackOverlayInner({
 
   const isControlledActive = active !== undefined;
   const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
+  const hasStrokes = strokes.length > 0;
+  const canDraw = (isArmed || hasStrokes) && !saving && !capturing;
+  const armedPillActive = isArmed && !hasStrokes;
+
+  const currentPillSize: NativeSize = armedPillActive
+    ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
+    : { width: idlePillWidth, height: PILL_HEIGHT };
+
+  const resolvedPillPos = pillPosition
+    ? clampPillPosition(pillPosition, currentPillSize, screen, bottomOffset)
+    : computeDefaultPillPosition(
+        screen,
+        currentPillSize,
+        touchTriggerPosition,
+        bottomOffset
+      );
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const strokesRef = useRef<NativeStroke[]>(strokes);
   const activeStrokeRef = useRef<NativeStroke | null>(activeStroke);
   const isArmedRef = useRef<boolean>(isArmed);
+  const armedPillActiveRef = useRef<boolean>(armedPillActive);
   const keyboardHeightRef = useRef<number>(keyboardHeight);
+  const svgModRef = useRef<ResolvedSvgModule | null>(svgMod);
+  const screenRef = useRef<NativeScreenMetrics>(screen);
+  const bottomOffsetRef = useRef<number>(bottomOffset);
+  const idlePillWidthRef = useRef<number>(idlePillWidth);
+  const currentPillSizeRef = useRef<NativeSize>(currentPillSize);
+  const resolvedPillPosRef = useRef<NativePoint>(resolvedPillPos);
+  const pillDragStartRef = useRef<NativePoint | null>(null);
+  const pillDragMovedRef = useRef<boolean>(false);
+  const prevArmedPillRef = useRef<boolean>(armedPillActive);
+
   strokesRef.current = strokes;
   activeStrokeRef.current = activeStroke;
   isArmedRef.current = isArmed;
+  armedPillActiveRef.current = armedPillActive;
   keyboardHeightRef.current = keyboardHeight;
+  svgModRef.current = svgMod;
+  screenRef.current = screen;
+  bottomOffsetRef.current = bottomOffset;
+  idlePillWidthRef.current = idlePillWidth;
+  currentPillSizeRef.current = currentPillSize;
+  resolvedPillPosRef.current = resolvedPillPos;
+
+  useEffect(() => {
+    const prevArmed = prevArmedPillRef.current;
+    if (prevArmed === armedPillActive) return;
+    prevArmedPillRef.current = armedPillActive;
+    setPillPosition((prevPos) => {
+      if (!prevPos) return null;
+      const fromSize: NativeSize = prevArmed
+        ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
+        : { width: idlePillWidthRef.current, height: PILL_HEIGHT };
+      const toSize: NativeSize = armedPillActive
+        ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
+        : { width: idlePillWidthRef.current, height: PILL_HEIGHT };
+      return repositionPillForSizeChange(
+        prevPos,
+        fromSize,
+        toSize,
+        screenRef.current,
+        bottomOffsetRef.current
+      );
+    });
+  }, [armedPillActive]);
 
   const setArmed = useCallback(
     (next: boolean) => {
@@ -345,46 +475,160 @@ function NativeFeedbackOverlayInner({
     rn?.Keyboard.dismiss();
   }, [rn, setArmed]);
 
+  const startStroke = useCallback((pt: NativePoint | null) => {
+    if (!pt) return;
+    const next: NativeStroke = [pt];
+    activeStrokeRef.current = next;
+    setActiveStroke(next);
+  }, []);
+
+  const extendStroke = useCallback((pt: NativePoint | null) => {
+    if (!pt) return;
+    const next = appendStrokePoint(activeStrokeRef.current, pt);
+    activeStrokeRef.current = next;
+    setActiveStroke(next);
+  }, []);
+
+  const finishStroke = useCallback(() => {
+    const current = activeStrokeRef.current;
+    if (!current) return;
+    activeStrokeRef.current = null;
+    setActiveStroke(null);
+    const nextStrokes = finalizeNativeStroke(
+      strokesRef.current,
+      current,
+      TOUCH_MIN_STROKE_DISTANCE_PX
+    );
+    if (nextStrokes.length !== strokesRef.current.length) {
+      strokesRef.current = nextStrokes;
+      setStrokes(nextStrokes);
+    }
+  }, []);
+
+  const drawPanGesture = useMemo(() => {
+    if (!rnghMod) return null;
+    return buildNativeDrawPanGesture(
+      rnghMod.Gesture,
+      {
+        onBegin: (evt) => startStroke(extractGesturePoint(evt)),
+        onStart: (evt) => extendStroke(extractGesturePoint(evt)),
+        onUpdate: (evt) => extendStroke(extractGesturePoint(evt)),
+        onEnd: () => finishStroke(),
+        onFinalize: () => finishStroke(),
+      },
+      canDraw
+    );
+  }, [canDraw, extendStroke, finishStroke, rnghMod, startStroke]);
+
   const panResponder = useMemo(() => {
     if (!rn) return null;
-    const finishStroke = () => {
-      const current = activeStrokeRef.current;
-      activeStrokeRef.current = null;
-      setActiveStroke(null);
-      if (current && current.length > 0) {
-        const shouldKeep =
-          strokesRef.current.length === 0 ||
-          isSignificantStroke(current, TOUCH_MIN_STROKE_DISTANCE_PX);
-        if (shouldKeep) {
-          setStrokes((existing) => [...existing, current]);
-        }
-      }
-    };
-
     return rn.PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (evt: RNPanResponderGestureEvent) => {
-        const pt = extractTouchPoint(evt);
-        if (!pt) return;
-        const next: NativeStroke = [pt];
-        activeStrokeRef.current = next;
-        setActiveStroke(next);
+        startStroke(extractTouchPoint(evt));
       },
       onPanResponderMove: (evt: RNPanResponderGestureEvent) => {
-        const pt = extractTouchPoint(evt);
-        if (!pt) return;
-        setActiveStroke((prev) => {
-          const next = prev ? [...prev, pt] : [pt];
-          activeStrokeRef.current = next;
-          return next;
-        });
+        extendStroke(extractTouchPoint(evt));
       },
       onPanResponderRelease: finishStroke,
       onPanResponderTerminate: finishStroke,
     });
-  }, [rn]);
+  }, [extendStroke, finishStroke, rn, startStroke]);
+
+  const handlePillTap = useCallback(() => {
+    if (armedPillActiveRef.current) {
+      clearAll();
+      return;
+    }
+    if (!svgModRef.current) {
+      showToast(
+        'err',
+        'Missing react-native-svg — install react-native-svg to draw feedback circles.'
+      );
+      return;
+    }
+    setArmed(true);
+  }, [clearAll, setArmed, showToast]);
+
+  const handlePillDragStart = useCallback(() => {
+    pillDragStartRef.current = resolvedPillPosRef.current;
+  }, []);
+
+  const handlePillDragUpdate = useCallback((tx: number, ty: number) => {
+    const start = pillDragStartRef.current ?? resolvedPillPosRef.current;
+    pillDragStartRef.current = start;
+    setPillPosition(
+      clampPillPosition(
+        { x: start.x + tx, y: start.y + ty },
+        currentPillSizeRef.current,
+        screenRef.current,
+        bottomOffsetRef.current
+      )
+    );
+  }, []);
+
+  const handlePillDragFinalize = useCallback(() => {
+    pillDragStartRef.current = null;
+  }, []);
+
+  const pillGesture = useMemo(() => {
+    if (!rnghMod) return null;
+    return buildNativePillGesture(rnghMod.Gesture, {
+      onDragStart: handlePillDragStart,
+      onDragUpdate: handlePillDragUpdate,
+      onDragFinalize: handlePillDragFinalize,
+      onTap: handlePillTap,
+    });
+  }, [
+    handlePillDragFinalize,
+    handlePillDragStart,
+    handlePillDragUpdate,
+    handlePillTap,
+    rnghMod,
+  ]);
+
+  const pillPanResponder = useMemo(() => {
+    if (!rn) return null;
+    return rn.PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        pillDragStartRef.current = resolvedPillPosRef.current;
+        pillDragMovedRef.current = false;
+      },
+      onPanResponderMove: (
+        _evt: RNPanResponderGestureEvent,
+        gestureState: { dx?: number; dy?: number }
+      ) => {
+        const dx = typeof gestureState?.dx === 'number' ? gestureState.dx : 0;
+        const dy = typeof gestureState?.dy === 'number' ? gestureState.dy : 0;
+        if (
+          !pillDragMovedRef.current &&
+          Math.hypot(dx, dy) >= PILL_DRAG_SLOP_PX
+        ) {
+          pillDragMovedRef.current = true;
+        }
+        if (pillDragMovedRef.current) {
+          handlePillDragUpdate(dx, dy);
+        }
+      },
+      onPanResponderRelease: () => {
+        const moved = pillDragMovedRef.current;
+        pillDragStartRef.current = null;
+        pillDragMovedRef.current = false;
+        if (!moved) {
+          handlePillTap();
+        }
+      },
+      onPanResponderTerminate: () => {
+        pillDragStartRef.current = null;
+        pillDragMovedRef.current = false;
+      },
+    });
+  }, [handlePillDragUpdate, handlePillTap, rn]);
 
   const handleSave = useCallback(async () => {
     if (!rn || strokesRef.current.length === 0 || saving) return;
@@ -582,30 +826,121 @@ function NativeFeedbackOverlayInner({
   }
 
   const { View, Text, TextInput, Pressable, StyleSheet } = rn;
-  const hasStrokes = strokes.length > 0;
-  const canDraw = (isArmed || hasStrokes) && !saving && !capturing;
   const showTouchTrigger = shouldShowTouchTrigger(
     touchTrigger,
     true,
     isArmed,
     hasStrokes
   );
-  const armedPillActive = isArmed && !hasStrokes;
   const showCornerPill = !saving && !capturing && (showTouchTrigger || armedPillActive);
-  const isLeftAnchored = touchTriggerPosition === 'bottom-left';
   const dockBottom = computeNativeDockBottomOffset(bottomOffset, keyboardHeight);
   const dockAtTop = dockPosition === 'top';
 
-  const handleArmPress = () => {
-    if (!svgMod) {
-      showToast(
-        'err',
-        'Missing react-native-svg — install react-native-svg to draw feedback circles.'
-      );
-      return;
-    }
-    setArmed(true);
-  };
+  const pillNode = showCornerPill ? (
+    <View
+      collapsable={false}
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={
+        armedPillActive
+          ? 'Cancel circle mode'
+          : 'Circle an element to give feedback'
+      }
+      pointerEvents={activeStroke ? 'none' : 'auto'}
+      onLayout={
+        armedPillActive
+          ? undefined
+          : (e: { nativeEvent?: { layout?: { width?: number } } }) => {
+              const w = e?.nativeEvent?.layout?.width;
+              if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+                const rounded = Math.round(w);
+                if (Math.abs(rounded - idlePillWidthRef.current) >= 1) {
+                  idlePillWidthRef.current = rounded;
+                  setIdlePillWidth(rounded);
+                }
+              }
+            }
+      }
+      {...(!rnghMod && pillPanResponder ? pillPanResponder.panHandlers : {})}
+      style={
+        armedPillActive
+          ? {
+              position: 'absolute',
+              left: resolvedPillPos.x,
+              top: resolvedPillPos.y,
+              width: PILL_ARMED_SIZE,
+              height: PILL_ARMED_SIZE,
+              borderRadius: PILL_ARMED_SIZE / 2,
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: 'rgba(14, 14, 18, 0.94)',
+              borderWidth: 1.5,
+              borderColor: '#FF2D55',
+              shadowColor: '#000000',
+              shadowOpacity: 0.5,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 6 },
+              elevation: 12,
+            }
+          : {
+              position: 'absolute',
+              left: resolvedPillPos.x,
+              top: resolvedPillPos.y,
+              height: PILL_HEIGHT,
+              minWidth: PILL_ARMED_SIZE,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              backgroundColor: 'rgba(14, 14, 18, 0.92)',
+              borderWidth: 1,
+              borderColor: 'rgba(255, 255, 255, 0.2)',
+              borderRadius: 999,
+              paddingLeft: 13,
+              paddingRight: 16,
+              shadowColor: '#000000',
+              shadowOpacity: 0.45,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 6 },
+              elevation: 10,
+            }
+      }
+    >
+      {armedPillActive ? (
+        <Text
+          style={{
+            color: '#FFFFFF',
+            fontSize: 18,
+            fontWeight: '700',
+            lineHeight: 20,
+          }}
+        >
+          ✕
+        </Text>
+      ) : (
+        <>
+          <View
+            style={{
+              width: 14,
+              height: 14,
+              borderRadius: 999,
+              borderWidth: 2.25,
+              borderColor: '#FF2D55',
+            }}
+          />
+          <Text
+            style={{
+              color: '#FFFFFF',
+              fontSize: 14,
+              fontWeight: '600',
+            }}
+          >
+            Circle
+          </Text>
+        </>
+      )}
+    </View>
+  ) : null;
 
   return (
     <View
@@ -616,12 +951,19 @@ function NativeFeedbackOverlayInner({
       ]}
     >
       {/* Full-screen touch capture layer while circle mode is active */}
-      {canDraw && panResponder && (
-        <View
-          style={StyleSheet.absoluteFillObject}
-          {...panResponder.panHandlers}
-        />
-      )}
+      {canDraw &&
+        (rnghMod && drawPanGesture ? (
+          <rnghMod.GestureDetector gesture={drawPanGesture}>
+            <View collapsable={false} style={StyleSheet.absoluteFillObject} />
+          </rnghMod.GestureDetector>
+        ) : (
+          panResponder && (
+            <View
+              style={StyleSheet.absoluteFillObject}
+              {...panResponder.panHandlers}
+            />
+          )
+        ))}
 
       {/* Red freehand annotation strokes — kept visible during screenshot capture */}
       {allStrokes.length > 0 && svgMod && (
@@ -659,119 +1001,15 @@ function NativeFeedbackOverlayInner({
         </View>
       )}
 
-      {/* Floating corner Circle / Armed pill (hidden during capture) */}
-      {showCornerPill && (
-        <View
-          style={{
-            position: 'absolute',
-            bottom: Math.max(0, Math.round(bottomOffset)) + 20,
-            ...(isLeftAnchored ? { left: 16 } : { right: 16 }),
-            minHeight: 44,
-            minWidth: 44,
-            flexDirection: 'row',
-            alignItems: 'center',
-            backgroundColor: armedPillActive
-              ? 'rgba(12, 12, 16, 0.95)'
-              : 'rgba(14, 14, 18, 0.92)',
-            borderWidth: 1,
-            borderColor: armedPillActive
-              ? 'rgba(255, 45, 85, 0.75)'
-              : 'rgba(255, 255, 255, 0.2)',
-            borderRadius: 999,
-            paddingLeft: 13,
-            paddingRight: armedPillActive ? 6 : 16,
-            shadowColor: '#000000',
-            shadowOpacity: 0.45,
-            shadowRadius: 12,
-            shadowOffset: { width: 0, height: 6 },
-            elevation: 10,
-          }}
-        >
-          {armedPillActive ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 10,
-              }}
-            >
-              <View
-                style={{
-                  width: 9,
-                  height: 9,
-                  borderRadius: 999,
-                  backgroundColor: '#FF2D55',
-                }}
-              />
-              <Text
-                style={{
-                  color: '#FFFFFF',
-                  fontSize: 14,
-                  fontWeight: '600',
-                }}
-              >
-                Drag to circle
-              </Text>
-              <Pressable
-                onPress={clearAll}
-                hitSlop={6}
-                accessibilityRole="button"
-                accessibilityLabel="Cancel circle mode"
-                style={{
-                  backgroundColor: 'rgba(255, 255, 255, 0.14)',
-                  borderRadius: 999,
-                  paddingHorizontal: 14,
-                  minHeight: 36,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Text
-                  style={{
-                    color: '#FFFFFF',
-                    fontSize: 13,
-                    fontWeight: '600',
-                  }}
-                >
-                  Cancel
-                </Text>
-              </Pressable>
-            </View>
-          ) : (
-            <Pressable
-              onPress={handleArmPress}
-              accessibilityRole="button"
-              accessibilityLabel="Circle an element to give feedback"
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                minHeight: 44,
-                justifyContent: 'center',
-              }}
-            >
-              <View
-                style={{
-                  width: 14,
-                  height: 14,
-                  borderRadius: 999,
-                  borderWidth: 2.25,
-                  borderColor: '#FF2D55',
-                }}
-              />
-              <Text
-                style={{
-                  color: '#FFFFFF',
-                  fontSize: 14,
-                  fontWeight: '600',
-                }}
-              >
-                Circle
-              </Text>
-            </Pressable>
-          )}
-        </View>
-      )}
+      {/* Draggable floating Circle pill / compact ✕ Cancel chip (hidden during capture) */}
+      {pillNode &&
+        (rnghMod && pillGesture ? (
+          <rnghMod.GestureDetector gesture={pillGesture}>
+            {pillNode}
+          </rnghMod.GestureDetector>
+        ) : (
+          pillNode
+        ))}
 
       {/* Floating note dock once at least one circle is drawn (hidden during capture) */}
       {hasStrokes && !capturing && (

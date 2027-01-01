@@ -5,14 +5,30 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { createFeedbackServer } from '../scripts/feedback-server.mjs';
 import {
+  NATIVE_DRAW_PAN_CONFIG,
+  PILL_ARMED_SIZE,
+  PILL_DEFAULT_BOTTOM,
+  PILL_DRAG_SLOP_PX,
+  PILL_EDGE_MARGIN,
+  PILL_HEIGHT,
+  PILL_IDLE_DEFAULT_WIDTH,
+  PILL_SAFE_TOP,
+  appendStrokePoint,
+  buildNativeDrawPanGesture,
   buildNativeFeedbackPayload,
+  buildNativePillGesture,
+  clampPillPosition,
+  computeDefaultPillPosition,
   computeNativeDockBottomOffset,
   computeNormalizedBounds,
   computeStrokeBounds,
+  extractGesturePoint,
+  finalizeNativeStroke,
   normalizeImageDataUrl,
   normalizePlatform,
   readNativeEnvEndpoint,
   readNativeEnvToken,
+  repositionPillForSizeChange,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
 import {
@@ -305,5 +321,290 @@ describe('buildNativeFeedbackPayload & receiver compatibility', () => {
     assert.equal(typeof nativeMod.WebFeedbackOverlay, 'function');
     assert.equal(typeof nativeMod.WebDeviceFrame, 'function');
     assert.equal(nativeMod.WebFeedbackOverlay({ enabled: false }), null);
+  });
+});
+
+function createMockRNGH() {
+  const createChain = (kind) => {
+    const config = { kind, calls: {}, handlers: {} };
+    const chain = {
+      config,
+      enabled(v) {
+        config.calls.enabled = v;
+        return chain;
+      },
+      minDistance(v) {
+        config.calls.minDistance = v;
+        return chain;
+      },
+      maxDistance(v) {
+        config.calls.maxDistance = v;
+        return chain;
+      },
+      shouldCancelWhenOutside(v) {
+        config.calls.shouldCancelWhenOutside = v;
+        return chain;
+      },
+      runOnJS(v) {
+        config.calls.runOnJS = v;
+        return chain;
+      },
+      onBegin(cb) {
+        config.handlers.onBegin = cb;
+        return chain;
+      },
+      onStart(cb) {
+        config.handlers.onStart = cb;
+        return chain;
+      },
+      onUpdate(cb) {
+        config.handlers.onUpdate = cb;
+        return chain;
+      },
+      onEnd(cb) {
+        config.handlers.onEnd = cb;
+        return chain;
+      },
+      onFinalize(cb) {
+        config.handlers.onFinalize = cb;
+        return chain;
+      },
+    };
+    return chain;
+  };
+
+  return {
+    Pan: () => createChain('Pan'),
+    Tap: () => createChain('Tap'),
+    Exclusive: (...gestures) => ({ composite: 'Exclusive', gestures }),
+    Race: (...gestures) => ({ composite: 'Race', gestures }),
+  };
+}
+
+describe('native RNGH drawing gesture & stroke finalization', () => {
+  it('extracts view-local gesture points with absoluteX/Y fallback', () => {
+    assert.deepEqual(extractGesturePoint({ x: 12, y: 34, absoluteX: 99, absoluteY: 99 }), {
+      x: 12,
+      y: 34,
+    });
+    assert.deepEqual(extractGesturePoint({ absoluteX: 50, absoluteY: 80 }), {
+      x: 50,
+      y: 80,
+    });
+    assert.equal(extractGesturePoint({ x: Number.NaN, y: 10 }), null);
+    assert.equal(extractGesturePoint(null), null);
+  });
+
+  it('appends points without duplicating identical consecutive coordinates', () => {
+    let stroke = appendStrokePoint(null, { x: 10, y: 20 });
+    stroke = appendStrokePoint(stroke, { x: 10, y: 20 });
+    stroke = appendStrokePoint(stroke, { x: 25, y: 35 });
+    assert.deepEqual(stroke, [
+      { x: 10, y: 20 },
+      { x: 25, y: 35 },
+    ]);
+  });
+
+  it('finalizes strokes on release or termination and filters micro-taps on subsequent strokes', () => {
+    assert.deepEqual(finalizeNativeStroke([], null), []);
+    assert.deepEqual(finalizeNativeStroke([], []), []);
+
+    // First stroke is kept even if short
+    const afterFirst = finalizeNativeStroke([], [{ x: 10, y: 10 }, { x: 12, y: 12 }]);
+    assert.equal(afterFirst.length, 1);
+
+    // Subsequent micro-tap is filtered out
+    const afterMicroTap = finalizeNativeStroke(
+      afterFirst,
+      [{ x: 50, y: 50 }, { x: 52, y: 52 }],
+      TOUCH_MIN_STROKE_DISTANCE_PX
+    );
+    assert.equal(afterMicroTap.length, 1);
+
+    // Subsequent real drag is committed
+    const afterSecond = finalizeNativeStroke(
+      afterFirst,
+      [{ x: 50, y: 50 }, { x: 90, y: 80 }],
+      TOUCH_MIN_STROKE_DISTANCE_PX
+    );
+    assert.equal(afterSecond.length, 2);
+  });
+
+  it('builds RNGH draw pan with minDistance(0), shouldCancelWhenOutside(false), runOnJS(true), and commits on cancel', () => {
+    const mockRNGH = createMockRNGH();
+    let active = null;
+    let committed = [];
+
+    const finish = () => {
+      if (!active) return;
+      const current = active;
+      active = null;
+      committed = finalizeNativeStroke(committed, current);
+    };
+
+    const pan = buildNativeDrawPanGesture(
+      mockRNGH,
+      {
+        onBegin: (e) => {
+          const pt = extractGesturePoint(e);
+          if (pt) active = [pt];
+        },
+        onStart: (e) => {
+          const pt = extractGesturePoint(e);
+          if (pt) active = appendStrokePoint(active, pt);
+        },
+        onUpdate: (e) => {
+          const pt = extractGesturePoint(e);
+          if (pt) active = appendStrokePoint(active, pt);
+        },
+        onEnd: finish,
+        onFinalize: finish,
+      },
+      true
+    );
+
+    assert.equal(pan.config.calls.enabled, true);
+    assert.equal(pan.config.calls.minDistance, NATIVE_DRAW_PAN_CONFIG.minDistance);
+    assert.equal(pan.config.calls.minDistance, 0);
+    assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
+    assert.equal(pan.config.calls.runOnJS, true);
+
+    // Simulate a gesture that begins, updates, and is cancelled (onFinalize with success=false)
+    pan.config.handlers.onBegin({ x: 100, y: 200 });
+    pan.config.handlers.onStart({ x: 100, y: 200 });
+    pan.config.handlers.onUpdate({ x: 140, y: 220 });
+    pan.config.handlers.onFinalize({ x: 140, y: 220 }, false);
+
+    assert.equal(active, null);
+    assert.equal(committed.length, 1);
+    assert.deepEqual(committed[0], [
+      { x: 100, y: 200 },
+      { x: 140, y: 220 },
+    ]);
+  });
+});
+
+describe('native movable & collapsible pill helpers', () => {
+  it('builds RNGH Exclusive(Pan, Tap) pill gesture with drag slop and JS callbacks', () => {
+    const mockRNGH = createMockRNGH();
+    const events = [];
+
+    const composite = buildNativePillGesture(mockRNGH, {
+      onDragStart: () => events.push(['start']),
+      onDragUpdate: (tx, ty) => events.push(['update', tx, ty]),
+      onDragFinalize: () => events.push(['finalize']),
+      onTap: () => events.push(['tap']),
+    });
+
+    assert.equal(composite.composite, 'Exclusive');
+    assert.equal(composite.gestures.length, 2);
+
+    const [pan, tap] = composite.gestures;
+    assert.equal(pan.config.kind, 'Pan');
+    assert.equal(pan.config.calls.minDistance, PILL_DRAG_SLOP_PX);
+    assert.equal(pan.config.calls.shouldCancelWhenOutside, false);
+    assert.equal(pan.config.calls.runOnJS, true);
+
+    assert.equal(tap.config.kind, 'Tap');
+    assert.equal(tap.config.calls.maxDistance, PILL_DRAG_SLOP_PX);
+    assert.equal(tap.config.calls.runOnJS, true);
+
+    // Failed tap must not trigger onTap; successful tap must trigger onTap
+    tap.config.handlers.onEnd({}, false);
+    tap.config.handlers.onEnd({}, true);
+    pan.config.handlers.onStart({});
+    pan.config.handlers.onUpdate({ translationX: -24, translationY: -40 });
+    pan.config.handlers.onFinalize({}, true);
+
+    assert.deepEqual(events, [
+      ['tap'],
+      ['start'],
+      ['update', -24, -40],
+      ['finalize'],
+    ]);
+
+    // Falls back to Race when Exclusive is unavailable
+    const raceOnly = {
+      Pan: mockRNGH.Pan,
+      Tap: mockRNGH.Tap,
+      Race: mockRNGH.Race,
+    };
+    const raced = buildNativePillGesture(raceOnly, {
+      onDragStart: () => {},
+      onDragUpdate: () => {},
+      onDragFinalize: () => {},
+      onTap: () => {},
+    });
+    assert.equal(raced.composite, 'Race');
+  });
+
+  it('computes default corner positions and clamps dragged coordinates within safe screen bounds', () => {
+    const screen = { width: 412, height: 915 };
+    const idleSize = { width: PILL_IDLE_DEFAULT_WIDTH, height: PILL_HEIGHT };
+
+    assert.deepEqual(
+      computeDefaultPillPosition(screen, idleSize, 'bottom-right', 0),
+      {
+        x: 412 - PILL_EDGE_MARGIN - PILL_IDLE_DEFAULT_WIDTH,
+        y: 915 - PILL_DEFAULT_BOTTOM - PILL_HEIGHT,
+      }
+    );
+    assert.deepEqual(
+      computeDefaultPillPosition(screen, idleSize, 'bottom-left', 24),
+      {
+        x: PILL_EDGE_MARGIN,
+        y: 915 - (24 + PILL_DEFAULT_BOTTOM) - PILL_HEIGHT,
+      }
+    );
+
+    // Clamps out-of-bounds drag coordinates to safe area
+    assert.deepEqual(clampPillPosition({ x: -50, y: -10 }, idleSize, screen, 0), {
+      x: PILL_EDGE_MARGIN,
+      y: PILL_SAFE_TOP,
+    });
+    assert.deepEqual(clampPillPosition({ x: 999, y: 9999 }, idleSize, screen, 10), {
+      x: 412 - PILL_EDGE_MARGIN - PILL_IDLE_DEFAULT_WIDTH,
+      y: 915 - (10 + PILL_DEFAULT_BOTTOM) - PILL_HEIGHT,
+    });
+  });
+
+  it('preserves pill center when collapsing to 44pt armed chip and expanding back', () => {
+    const screen = { width: 412, height: 915 };
+    const idleSize = { width: PILL_IDLE_DEFAULT_WIDTH, height: PILL_HEIGHT };
+    const armedSize = { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE };
+
+    const draggedIdlePos = { x: 150, y: 300 };
+    const armedPos = repositionPillForSizeChange(
+      draggedIdlePos,
+      idleSize,
+      armedSize,
+      screen,
+      0
+    );
+    assert.deepEqual(armedPos, {
+      x: 150 + (PILL_IDLE_DEFAULT_WIDTH - PILL_ARMED_SIZE) / 2,
+      y: 300,
+    });
+
+    const restoredIdlePos = repositionPillForSizeChange(
+      armedPos,
+      armedSize,
+      idleSize,
+      screen,
+      0
+    );
+    assert.deepEqual(restoredIdlePos, draggedIdlePos);
+
+    // Expanding near the right edge clamps cleanly inside the screen
+    const armedNearRight = { x: 412 - PILL_EDGE_MARGIN - PILL_ARMED_SIZE, y: 200 };
+    const expandedNearRight = repositionPillForSizeChange(
+      armedNearRight,
+      armedSize,
+      idleSize,
+      screen,
+      0
+    );
+    assert.equal(expandedNearRight.x, 412 - PILL_EDGE_MARGIN - PILL_IDLE_DEFAULT_WIDTH);
+    assert.equal(expandedNearRight.y, 200);
   });
 });

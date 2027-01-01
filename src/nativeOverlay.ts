@@ -1,6 +1,7 @@
 import type {
   FeedbackBounds,
   FeedbackCapturePayload,
+  FeedbackTouchTriggerPosition,
   FeedbackViewport,
 } from './types';
 import type { StrokePoint } from './touchOverlay';
@@ -8,6 +9,80 @@ import type { StrokePoint } from './touchOverlay';
 export type NativeStroke = StrokePoint[];
 
 export type NativePlatformOS = 'ios' | 'android' | 'unknown';
+
+export interface NativePoint {
+  x: number;
+  y: number;
+}
+
+export interface NativeSize {
+  width: number;
+  height: number;
+}
+
+export interface RNGHGestureEventLike {
+  x?: number;
+  y?: number;
+  absoluteX?: number;
+  absoluteY?: number;
+  translationX?: number;
+  translationY?: number;
+}
+
+export interface RNGHBaseGestureLike<T = unknown> {
+  enabled?: (enabled: boolean) => T;
+  runOnJS?: (runOnJS: boolean) => T;
+  shouldCancelWhenOutside?: (value: boolean) => T;
+  onBegin?: (cb: (event: RNGHGestureEventLike) => void) => T;
+  onStart?: (cb: (event: RNGHGestureEventLike) => void) => T;
+  onUpdate?: (cb: (event: RNGHGestureEventLike) => void) => T;
+  onEnd?: (cb: (event: RNGHGestureEventLike, success: boolean) => void) => T;
+  onFinalize?: (cb: (event: RNGHGestureEventLike, success: boolean) => void) => T;
+}
+
+export interface RNGHPanGestureLike extends RNGHBaseGestureLike<RNGHPanGestureLike> {
+  minDistance?: (distance: number) => RNGHPanGestureLike;
+}
+
+export interface RNGHTapGestureLike extends RNGHBaseGestureLike<RNGHTapGestureLike> {
+  maxDistance?: (distance: number) => RNGHTapGestureLike;
+}
+
+export interface RNGHGestureBuilderLike {
+  Pan: () => RNGHPanGestureLike;
+  Tap: () => RNGHTapGestureLike;
+  Exclusive?: (...gestures: unknown[]) => unknown;
+  Race?: (...gestures: unknown[]) => unknown;
+}
+
+export interface NativeDrawPanCallbacks {
+  onBegin: (event: RNGHGestureEventLike) => void;
+  onStart: (event: RNGHGestureEventLike) => void;
+  onUpdate: (event: RNGHGestureEventLike) => void;
+  onEnd: (event: RNGHGestureEventLike, success: boolean) => void;
+  onFinalize: (event: RNGHGestureEventLike, success: boolean) => void;
+}
+
+export interface NativePillGestureCallbacks {
+  onDragStart: () => void;
+  onDragUpdate: (translationX: number, translationY: number) => void;
+  onDragFinalize: () => void;
+  onTap: () => void;
+}
+
+export const NATIVE_DRAW_PAN_CONFIG = {
+  minDistance: 0,
+  shouldCancelWhenOutside: false,
+  runOnJS: true,
+} as const;
+
+export const PILL_EDGE_MARGIN = 16;
+export const PILL_SAFE_TOP = 48;
+export const PILL_DEFAULT_BOTTOM = 20;
+export const PILL_HEIGHT = 44;
+export const PILL_IDLE_DEFAULT_WIDTH = 96;
+export const PILL_ARMED_SIZE = 44;
+export const PILL_DRAG_SLOP_PX = 8;
 
 export interface NormalizedBounds {
   x: number;
@@ -329,4 +404,281 @@ export function buildNativeFeedbackPayload(
         : `native://${platform}`,
     appState,
   };
+}
+
+/**
+ * Extracts a finite `{ x, y }` point from an RNGH gesture event, preferring
+ * view-local `x`/`y` and falling back to `absoluteX`/`absoluteY`.
+ */
+export function extractGesturePoint(
+  event: RNGHGestureEventLike | null | undefined
+): NativePoint | null {
+  if (!event) return null;
+  const x = typeof event.x === 'number' ? event.x : event.absoluteX;
+  const y = typeof event.y === 'number' ? event.y : event.absoluteY;
+  if (typeof x !== 'number' || typeof y !== 'number') return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+/**
+ * Appends a point to an active stroke, skipping exact duplicate consecutive
+ * points (e.g. when RNGH fires `onBegin` and `onStart` at the same location).
+ */
+export function appendStrokePoint(
+  stroke: NativeStroke | null,
+  point: NativePoint
+): NativeStroke {
+  if (!stroke || stroke.length === 0) return [point];
+  const last = stroke[stroke.length - 1];
+  if (last.x === point.x && last.y === point.y) {
+    return stroke;
+  }
+  return [...stroke, point];
+}
+
+function isSignificantNativeStroke(
+  points: ReadonlyArray<StrokePoint>,
+  minDistancePx: number
+): boolean {
+  if (!Array.isArray(points) || points.length === 0) return false;
+  const threshold =
+    Number.isFinite(minDistancePx) && minDistancePx > 0 ? minDistancePx : 0;
+  if (threshold === 0) return true;
+  if (points.length < 2) return false;
+
+  let totalDistance = 0;
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    if (
+      !Number.isFinite(prev.x) ||
+      !Number.isFinite(prev.y) ||
+      !Number.isFinite(curr.x) ||
+      !Number.isFinite(curr.y)
+    ) {
+      continue;
+    }
+    totalDistance += Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    if (totalDistance >= threshold) return true;
+  }
+  return false;
+}
+
+/**
+ * Commits a finished or terminated active stroke onto `existingStrokes` when
+ * non-empty and significant (first stroke is always kept if non-empty;
+ * subsequent strokes must meet `minDistancePx` so micro-taps are ignored).
+ */
+export function finalizeNativeStroke(
+  existingStrokes: ReadonlyArray<NativeStroke>,
+  activeStroke: NativeStroke | null,
+  minDistancePx: number = 8
+): NativeStroke[] {
+  if (!activeStroke || activeStroke.length === 0) {
+    return [...existingStrokes];
+  }
+  const shouldKeep =
+    existingStrokes.length === 0 ||
+    isSignificantNativeStroke(activeStroke, minDistancePx);
+  if (!shouldKeep) {
+    return [...existingStrokes];
+  }
+  return [...existingStrokes, activeStroke];
+}
+
+/**
+ * Configures an RNGH `Gesture.Pan()` for the full-screen drawing layer so it
+ * activates immediately (`minDistance(0)`), stays active near screen edges
+ * (`shouldCancelWhenOutside(false)`), and dispatches callbacks on the JS
+ * thread (`runOnJS(true)`) without requiring Reanimated worklets.
+ */
+export function buildNativeDrawPanGesture(
+  gestureBuilder: Pick<RNGHGestureBuilderLike, 'Pan'>,
+  callbacks: NativeDrawPanCallbacks,
+  enabled: boolean
+): RNGHPanGestureLike {
+  let pan = gestureBuilder.Pan();
+  if (typeof pan.enabled === 'function') {
+    pan = pan.enabled(enabled);
+  }
+  if (typeof pan.minDistance === 'function') {
+    pan = pan.minDistance(NATIVE_DRAW_PAN_CONFIG.minDistance);
+  }
+  if (typeof pan.shouldCancelWhenOutside === 'function') {
+    pan = pan.shouldCancelWhenOutside(
+      NATIVE_DRAW_PAN_CONFIG.shouldCancelWhenOutside
+    );
+  }
+  if (typeof pan.runOnJS === 'function') {
+    pan = pan.runOnJS(NATIVE_DRAW_PAN_CONFIG.runOnJS);
+  }
+  if (typeof pan.onBegin === 'function') {
+    pan = pan.onBegin(callbacks.onBegin);
+  }
+  if (typeof pan.onStart === 'function') {
+    pan = pan.onStart(callbacks.onStart);
+  }
+  if (typeof pan.onUpdate === 'function') {
+    pan = pan.onUpdate(callbacks.onUpdate);
+  }
+  if (typeof pan.onEnd === 'function') {
+    pan = pan.onEnd(callbacks.onEnd);
+  }
+  if (typeof pan.onFinalize === 'function') {
+    pan = pan.onFinalize(callbacks.onFinalize);
+  }
+  return pan;
+}
+
+/**
+ * Configures an RNGH composite gesture (`Exclusive(Pan, Tap)` with fallback to
+ * `Race`) for the draggable Circle / Cancel pill so dragging moves the pill
+ * while a quick tap arms or cancels without triggering a drag.
+ */
+export function buildNativePillGesture(
+  gestureBuilder: RNGHGestureBuilderLike,
+  callbacks: NativePillGestureCallbacks
+): unknown {
+  let pan = gestureBuilder.Pan();
+  if (typeof pan.minDistance === 'function') {
+    pan = pan.minDistance(PILL_DRAG_SLOP_PX);
+  }
+  if (typeof pan.shouldCancelWhenOutside === 'function') {
+    pan = pan.shouldCancelWhenOutside(false);
+  }
+  if (typeof pan.runOnJS === 'function') {
+    pan = pan.runOnJS(true);
+  }
+  if (typeof pan.onStart === 'function') {
+    pan = pan.onStart(() => {
+      callbacks.onDragStart();
+    });
+  }
+  if (typeof pan.onUpdate === 'function') {
+    pan = pan.onUpdate((e) => {
+      const tx = typeof e.translationX === 'number' && Number.isFinite(e.translationX)
+        ? e.translationX
+        : 0;
+      const ty = typeof e.translationY === 'number' && Number.isFinite(e.translationY)
+        ? e.translationY
+        : 0;
+      callbacks.onDragUpdate(tx, ty);
+    });
+  }
+  if (typeof pan.onFinalize === 'function') {
+    pan = pan.onFinalize(() => {
+      callbacks.onDragFinalize();
+    });
+  }
+
+  let tap = gestureBuilder.Tap();
+  if (typeof tap.maxDistance === 'function') {
+    tap = tap.maxDistance(PILL_DRAG_SLOP_PX);
+  }
+  if (typeof tap.runOnJS === 'function') {
+    tap = tap.runOnJS(true);
+  }
+  if (typeof tap.onEnd === 'function') {
+    tap = tap.onEnd((_e, success) => {
+      if (success) {
+        callbacks.onTap();
+      }
+    });
+  }
+
+  if (typeof gestureBuilder.Exclusive === 'function') {
+    return gestureBuilder.Exclusive(pan, tap);
+  }
+  if (typeof gestureBuilder.Race === 'function') {
+    return gestureBuilder.Race(pan, tap);
+  }
+  return pan;
+}
+
+function getSafePillBounds(
+  pillSize: NativeSize,
+  screen: { width: number; height: number },
+  bottomOffset: number
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const safeW = Number.isFinite(screen.width) && screen.width > 0 ? screen.width : 390;
+  const safeH = Number.isFinite(screen.height) && screen.height > 0 ? screen.height : 844;
+  const pw = Number.isFinite(pillSize.width) && pillSize.width > 0 ? pillSize.width : PILL_ARMED_SIZE;
+  const ph = Number.isFinite(pillSize.height) && pillSize.height > 0 ? pillSize.height : PILL_HEIGHT;
+  const safeBottomOffset =
+    Number.isFinite(bottomOffset) && bottomOffset > 0 ? Math.round(bottomOffset) : 0;
+
+  const minX = PILL_EDGE_MARGIN;
+  const maxX = Math.max(minX, safeW - PILL_EDGE_MARGIN - pw);
+  const minY = PILL_SAFE_TOP;
+  const maxY = Math.max(minY, safeH - (safeBottomOffset + PILL_DEFAULT_BOTTOM) - ph);
+  return { minX, maxX, minY, maxY };
+}
+
+/**
+ * Clamps a pill's top-left `{ x, y }` position inside the screen safe bounds.
+ */
+export function clampPillPosition(
+  pos: NativePoint,
+  pillSize: NativeSize,
+  screen: { width: number; height: number },
+  bottomOffset: number = 0
+): NativePoint {
+  const { minX, maxX, minY, maxY } = getSafePillBounds(
+    pillSize,
+    screen,
+    bottomOffset
+  );
+  const x = Number.isFinite(pos.x) ? pos.x : maxX;
+  const y = Number.isFinite(pos.y) ? pos.y : maxY;
+  return {
+    x: Math.round(Math.min(maxX, Math.max(minX, x))),
+    y: Math.round(Math.min(maxY, Math.max(minY, y))),
+  };
+}
+
+/**
+ * Computes the default resting corner position for the floating pill before
+ * the user drags it.
+ */
+export function computeDefaultPillPosition(
+  screen: { width: number; height: number },
+  pillSize: NativeSize,
+  position: FeedbackTouchTriggerPosition = 'bottom-right',
+  bottomOffset: number = 0
+): NativePoint {
+  const { minX, maxX, maxY } = getSafePillBounds(
+    pillSize,
+    screen,
+    bottomOffset
+  );
+  return {
+    x: Math.round(position === 'bottom-left' ? minX : maxX),
+    y: Math.round(maxY),
+  };
+}
+
+/**
+ * Adjusts a user-dragged pill position when the pill transitions between its
+ * wider idle state and compact 44pt armed chip, preserving its center point
+ * and clamping inside the safe screen bounds.
+ */
+export function repositionPillForSizeChange(
+  pos: NativePoint,
+  fromSize: NativeSize,
+  toSize: NativeSize,
+  screen: { width: number; height: number },
+  bottomOffset: number = 0
+): NativePoint {
+  const centerX = pos.x + fromSize.width / 2;
+  const centerY = pos.y + fromSize.height / 2;
+  return clampPillPosition(
+    {
+      x: centerX - toSize.width / 2,
+      y: centerY - toSize.height / 2,
+    },
+    toSize,
+    screen,
+    bottomOffset
+  );
 }

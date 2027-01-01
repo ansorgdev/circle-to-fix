@@ -14,6 +14,7 @@ export default defineConfig({
     'react',
     'modern-screenshot',
     'react-native',
+    'react-native-gesture-handler',
     'react-native-svg',
     'react-native-view-shot',
   ],
