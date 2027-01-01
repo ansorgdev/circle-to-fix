@@ -34,5 +34,5 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build library & demo
-        run: npm run build:demo
+      - name: Build library
+        run: npm run build

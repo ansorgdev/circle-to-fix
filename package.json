@@ -40,13 +40,12 @@
     "README.md"
   ],
   "scripts": {
+    "dev": "tsup --watch",
     "build": "tsup",
-    "build:demo": "npm run build && npm --prefix demo install --no-audit --no-fund && npm --prefix demo run build",
-    "dev:demo": "npm run build && npm --prefix demo run dev",
     "feedback": "node scripts/feedback-server.mjs",
     "feedback:server": "node scripts/feedback-server.mjs",
     "dev:feedback": "node scripts/dev-web-feedback.mjs",
-    "lint": "eslint src scripts demo/src",
+    "lint": "eslint src scripts",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run build"
   },
