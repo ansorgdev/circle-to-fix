@@ -363,6 +363,11 @@ describe(
           deviceScaleFactor: 1,
           mobile: false,
         });
+        // Pin motion preference: some CI runners report `reduce` by default,
+        // which skips the morph and snaps straight to the final phone width.
+        await send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+        });
 
         await send('Page.navigate', { url: baseUrl });
 
