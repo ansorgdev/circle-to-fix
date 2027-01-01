@@ -21,11 +21,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # No registry-url on purpose: actions/setup-node@v4 would write
+      # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` with a placeholder,
+      # and npm then prefers that over the OIDC exchange (E404).
+      # Leaving it out keeps the OIDC Trusted Publishing path working.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           cache: npm
 
       - name: Install dependencies
