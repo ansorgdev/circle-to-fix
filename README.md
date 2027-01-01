@@ -8,9 +8,7 @@ Hold **Shift** (or **Alt**), circle anything in your running web app, type a sho
 
 **[Try the live interactive demo → ansorg.dev/circle-to-fix](https://ansorg.dev/circle-to-fix)**
 
-<!-- Demo GIF placeholder: drop demo.gif in the repo root (or host it) and replace this comment with:
-![Circle to Fix demo — hold Shift, circle UI, type note, Enter, agent edits the file](./demo.gif)
--->
+![Circle to Fix demo — hold Shift, circle a UI bug, type a note, press Enter, and the annotated screenshot plus component source land in your agent's payload](https://raw.githubusercontent.com/ansorgdev/circle-to-fix/main/demo.gif)
 
 Works out of the box with **Expo / React Native Web** (conditional package exports resolve to zero-overhead no-op stubs on iOS & Android) and **plain React** (Vite, Next.js, etc.).
 
