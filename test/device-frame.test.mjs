@@ -267,6 +267,7 @@ describe(
         [
           '--headless=new',
           '--disable-gpu',
+          '--disable-dev-shm-usage',
           '--no-first-run',
           '--no-default-browser-check',
           '--remote-debugging-port=0',
@@ -288,7 +289,7 @@ describe(
                   `Timed out waiting for DevTools URL. stderr: ${stderrBuf}`
                 )
               ),
-            10000
+            30000
           );
           chrome.stderr.on('data', (chunk) => {
             stderrBuf += chunk.toString('utf8');
