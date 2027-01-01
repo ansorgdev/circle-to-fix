@@ -29,6 +29,7 @@ import {
   readNativeEnvEndpoint,
   readNativeEnvToken,
   repositionPillForSizeChange,
+  resolvePillDragStartPosition,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
 import {
@@ -565,6 +566,58 @@ describe('native movable & collapsible pill helpers', () => {
       x: 200,
       y: 64,
     });
+  });
+
+  it('resolves pill drag start from anchor math when undragged and from stored pillPosition when dragged', () => {
+    const overlayBox = { width: 411, height: 891 };
+    const idleSize = { width: 90, height: PILL_HEIGHT };
+
+    // Undragged bottom-right pill derives its true anchored corner (never stale onLayout y=-64)
+    assert.deepEqual(
+      resolvePillDragStartPosition(null, overlayBox, idleSize, 'bottom-right', 0, 56),
+      {
+        x: 411 - PILL_EDGE_MARGIN - 90,
+        y: 891 - PILL_DEFAULT_BOTTOM - PILL_HEIGHT,
+      }
+    );
+
+    // Undragged bottom-left pill with custom bottomOffset
+    assert.deepEqual(
+      resolvePillDragStartPosition(null, overlayBox, idleSize, 'bottom-left', 24, 56),
+      {
+        x: PILL_EDGE_MARGIN,
+        y: 891 - (24 + PILL_DEFAULT_BOTTOM) - PILL_HEIGHT,
+      }
+    );
+
+    // Already dragged pill starts from stored pillPosition
+    assert.deepEqual(
+      resolvePillDragStartPosition(
+        { x: 180, y: 420 },
+        overlayBox,
+        idleSize,
+        'bottom-right',
+        0,
+        56
+      ),
+      { x: 180, y: 420 }
+    );
+
+    // Non-finite stored position falls back safely to anchor math
+    assert.deepEqual(
+      resolvePillDragStartPosition(
+        { x: Number.NaN, y: -64 },
+        overlayBox,
+        idleSize,
+        'bottom-right',
+        0,
+        56
+      ),
+      {
+        x: 411 - PILL_EDGE_MARGIN - 90,
+        y: 891 - PILL_DEFAULT_BOTTOM - PILL_HEIGHT,
+      }
+    );
   });
 
   it('computes default corner positions and clamps dragged coordinates within safe screen bounds', () => {

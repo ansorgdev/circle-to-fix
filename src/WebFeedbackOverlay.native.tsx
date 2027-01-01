@@ -31,6 +31,7 @@ import {
   readNativeEnvEndpoint,
   readNativeEnvToken,
   repositionPillForSizeChange,
+  resolvePillDragStartPosition,
   strokeToSvgPath,
 } from './nativeOverlay';
 import {
@@ -280,6 +281,149 @@ function extractTouchPoint(
   return { x, y };
 }
 
+interface DrawLayerBoundaryProps {
+  fallback: React.ReactNode;
+  children: React.ReactNode;
+}
+
+interface DrawLayerBoundaryState {
+  hasError: boolean;
+}
+
+class NativeDrawLayerErrorBoundary extends React.Component<
+  DrawLayerBoundaryProps,
+  DrawLayerBoundaryState
+> {
+  state: DrawLayerBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): DrawLayerBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.error(
+      '[circle-to-fix] draw layer error, falling back to PanResponder:',
+      error
+    );
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+interface NativeDrawLayerProps {
+  rn: ReactNativeModule;
+  rnghMod: ResolvedGestureHandlerModule | null;
+  drawPanGesture: unknown;
+  panResponder: RNPanResponderInstance | null;
+  layoutBox: NativeSize;
+}
+
+function NativeDrawLayer({
+  rn,
+  rnghMod,
+  drawPanGesture,
+  panResponder,
+  layoutBox,
+}: NativeDrawLayerProps) {
+  const { View, StyleSheet } = rn;
+  const useRngh = Boolean(rnghMod && drawPanGesture);
+  const mode = useRngh ? 'rngh' : 'panResponder';
+  const safeWidth =
+    Number.isFinite(layoutBox.width) && layoutBox.width > 0
+      ? Math.round(layoutBox.width)
+      : 1;
+  const safeHeight =
+    Number.isFinite(layoutBox.height) && layoutBox.height > 0
+      ? Math.round(layoutBox.height)
+      : 1;
+  const lastLayoutKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    console.log(
+      '[circle-to-fix] draw layer mount ' +
+        JSON.stringify({ mode, width: safeWidth, height: safeHeight })
+    );
+    return () => {
+      console.log(
+        '[circle-to-fix] draw layer unmount ' + JSON.stringify({ mode })
+      );
+    };
+  }, [mode, safeWidth, safeHeight]);
+
+  const handleSurfaceLayout = useCallback(
+    (e: {
+      nativeEvent?: {
+        layout?: { x?: number; y?: number; width?: number; height?: number };
+      };
+    }) => {
+      const l = e?.nativeEvent?.layout;
+      if (!l) return;
+      const key = `${mode}:${l.x},${l.y},${l.width},${l.height}`;
+      if (key === lastLayoutKeyRef.current) return;
+      lastLayoutKeyRef.current = key;
+      console.log(
+        '[circle-to-fix] draw layer layout ' +
+          JSON.stringify({
+            mode,
+            x: l.x,
+            y: l.y,
+            width: l.width,
+            height: l.height,
+          })
+      );
+    },
+    [mode]
+  );
+
+  const panResponderLayer = panResponder ? (
+    <View
+      collapsable={false}
+      pointerEvents="auto"
+      onLayout={handleSurfaceLayout}
+      style={[
+        StyleSheet.absoluteFillObject,
+        { backgroundColor: 'transparent' },
+      ]}
+      {...panResponder.panHandlers}
+    />
+  ) : null;
+
+  if (!useRngh || !rnghMod) {
+    return panResponderLayer;
+  }
+
+  return (
+    <NativeDrawLayerErrorBoundary fallback={panResponderLayer}>
+      <View
+        collapsable={false}
+        pointerEvents="auto"
+        style={[
+          StyleSheet.absoluteFillObject,
+          { backgroundColor: 'transparent' },
+        ]}
+      >
+        <rnghMod.GestureDetector gesture={drawPanGesture}>
+          <View
+            collapsable={false}
+            pointerEvents="auto"
+            onLayout={handleSurfaceLayout}
+            style={{
+              width: safeWidth,
+              height: safeHeight,
+              backgroundColor: 'transparent',
+            }}
+          />
+        </rnghMod.GestureDetector>
+      </View>
+    </NativeDrawLayerErrorBoundary>
+  );
+}
+
 function NativeFeedbackOverlayInner({
   endpoint,
   token,
@@ -440,6 +584,8 @@ function NativeFeedbackOverlayInner({
   const bottomOffsetRef = useRef<number>(bottomOffset);
   const idlePillWidthRef = useRef<number>(idlePillWidth);
   const currentPillSizeRef = useRef<NativeSize>(currentPillSize);
+  const pillPositionRef = useRef<NativePoint | null>(pillPosition);
+  const touchTriggerPositionRef = useRef(touchTriggerPosition);
   const resolvedPillPosRef = useRef<NativePoint>(resolvedPillPos);
   const pillDragStartRef = useRef<NativePoint | null>(null);
   const pillDragMovedRef = useRef<boolean>(false);
@@ -463,6 +609,8 @@ function NativeFeedbackOverlayInner({
   bottomOffsetRef.current = bottomOffset;
   idlePillWidthRef.current = idlePillWidth;
   currentPillSizeRef.current = currentPillSize;
+  pillPositionRef.current = pillPosition;
+  touchTriggerPositionRef.current = touchTriggerPosition;
   resolvedPillPosRef.current = resolvedPillPos;
   overlaySizeRef.current = overlaySize;
   pillSafeTopRef.current = pillSafeTop;
@@ -675,12 +823,28 @@ function NativeFeedbackOverlayInner({
   }, []);
 
   const handlePillDragStart = useCallback(() => {
-    const layout = pillLayoutRef.current;
-    const start = layout
-      ? { x: layout.x, y: layout.y }
-      : resolvedPillPosRef.current;
+    const box =
+      overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
+        ? overlaySizeRef.current
+        : screenRef.current;
+    const start = resolvePillDragStartPosition(
+      pillPositionRef.current,
+      box,
+      currentPillSizeRef.current,
+      touchTriggerPositionRef.current,
+      bottomOffsetRef.current,
+      pillSafeTopRef.current
+    );
     pillDragStartRef.current = start;
-    console.log('[circle-to-fix] pill drag start ' + JSON.stringify(start));
+    console.log(
+      '[circle-to-fix] pill drag start ' +
+        JSON.stringify({
+          start,
+          dragged: pillPositionRef.current !== null,
+          layoutBox: box,
+          pillSize: currentPillSizeRef.current,
+        })
+    );
   }, []);
 
   const handlePillDragFinalize = useCallback(() => {
@@ -716,10 +880,18 @@ function NativeFeedbackOverlayInner({
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        const layout = pillLayoutRef.current;
-        pillDragStartRef.current = layout
-          ? { x: layout.x, y: layout.y }
-          : resolvedPillPosRef.current;
+        const box =
+          overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
+            ? overlaySizeRef.current
+            : screenRef.current;
+        pillDragStartRef.current = resolvePillDragStartPosition(
+          pillPositionRef.current,
+          box,
+          currentPillSizeRef.current,
+          touchTriggerPositionRef.current,
+          bottomOffsetRef.current,
+          pillSafeTopRef.current
+        );
         pillDragMovedRef.current = false;
       },
       onPanResponderMove: (
@@ -1082,45 +1254,26 @@ function NativeFeedbackOverlayInner({
       }}
       style={[
         StyleSheet.absoluteFillObject,
-        { zIndex, elevation: zIndex },
+        {
+          zIndex,
+          elevation: Math.min(Math.max(0, zIndex), 24),
+          backgroundColor: 'transparent',
+        },
       ]}
     >
       {/* Full-screen touch capture layer while circle mode is active.
           Keep position:'absolute' OUTSIDE GestureDetector with an explicit-size
-          in-flow child so RNGH v3's host GestureDetector gets full-screen bounds
-          instead of collapsing to 0x0. */}
-      {canDraw &&
-        (rnghMod && drawPanGesture ? (
-          <View
-            collapsable={false}
-            pointerEvents="auto"
-            style={StyleSheet.absoluteFillObject}
-          >
-            <rnghMod.GestureDetector gesture={drawPanGesture}>
-              <View
-                collapsable={false}
-                pointerEvents="box-only"
-                style={{
-                  width: layoutBox.width,
-                  height: layoutBox.height,
-                  backgroundColor: 'rgba(0, 0, 0, 0.001)',
-                }}
-              />
-            </rnghMod.GestureDetector>
-          </View>
-        ) : (
-          panResponder && (
-            <View
-              collapsable={false}
-              pointerEvents="box-only"
-              style={[
-                StyleSheet.absoluteFillObject,
-                { backgroundColor: 'rgba(0, 0, 0, 0.001)' },
-              ]}
-              {...panResponder.panHandlers}
-            />
-          )
-        ))}
+          transparent child so RNGH v3's host GestureDetector gets full-screen
+          bounds without painting any opaque surface over the app. */}
+      {canDraw && (
+        <NativeDrawLayer
+          rn={rn}
+          rnghMod={rnghMod}
+          drawPanGesture={drawPanGesture}
+          panResponder={panResponder}
+          layoutBox={layoutBox}
+        />
+      )}
 
       {/* Red freehand annotation strokes — kept visible during screenshot capture */}
       {allStrokes.length > 0 && svgMod && (

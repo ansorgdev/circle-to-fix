@@ -713,6 +713,37 @@ export function computeDefaultPillPosition(
 }
 
 /**
+ * Resolves the pill's starting top-left `{ x, y }` position when a drag begins.
+ * Uses the stored dragged `pillPosition` when already dragged; otherwise
+ * computes the resting anchor position from `computeDefaultPillPosition` using
+ * the measured overlay box, pill size, corner, `bottomOffset`, and `safeTop`
+ * (never relying on a potentially stale `onLayout` `y` coordinate).
+ */
+export function resolvePillDragStartPosition(
+  pillPosition: NativePoint | null,
+  layoutBox: { width: number; height: number },
+  pillSize: NativeSize,
+  position: FeedbackTouchTriggerPosition = 'bottom-right',
+  bottomOffset: number = 0,
+  safeTop: number = PILL_SAFE_TOP
+): NativePoint {
+  if (
+    pillPosition &&
+    Number.isFinite(pillPosition.x) &&
+    Number.isFinite(pillPosition.y)
+  ) {
+    return { x: pillPosition.x, y: pillPosition.y };
+  }
+  return computeDefaultPillPosition(
+    layoutBox,
+    pillSize,
+    position,
+    bottomOffset,
+    safeTop
+  );
+}
+
+/**
  * Adjusts a user-dragged pill position when the pill transitions between its
  * wider idle state and compact 44pt armed chip, preserving its center point
  * and clamping inside the safe screen bounds.
