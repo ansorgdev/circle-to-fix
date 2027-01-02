@@ -149,16 +149,30 @@ export function App() {
             boxSizing: 'border-box',
             margin: '0 auto',
             paddingInline: pagePadX,
-            paddingBlock: insideIframe ? 0 : 'clamp(16px, 2.4vh, 28px)',
+            paddingTop: insideIframe ? 0 : 'clamp(24px, 4vh, 44px)',
+            paddingBottom: insideIframe ? 0 : 'clamp(16px, 2vh, 24px)',
             flex: insideIframe ? undefined : 1,
             display: 'flex',
             flexDirection: 'column',
-            justifyContent: insideIframe ? 'flex-start' : 'center',
+            justifyContent: 'flex-start',
             gap: insideIframe
               ? 'clamp(14px, 2.2vh, 22px)'
               : 'clamp(14px, 2vh, 22px)',
           }}
         >
+          <style>{`
+            [data-c2f-playground-elements="true"]::-webkit-scrollbar {
+              width: 6px;
+              height: 6px;
+            }
+            [data-c2f-playground-elements="true"]::-webkit-scrollbar-track {
+              background: transparent;
+            }
+            [data-c2f-playground-elements="true"]::-webkit-scrollbar-thumb {
+              background: rgba(255, 255, 255, 0.16);
+              border-radius: 999px;
+            }
+          `}</style>
           <header
             style={{
               display: 'flex',
@@ -405,11 +419,15 @@ export function App() {
                     <span style={{ color: '#71717a' }}>elements: </span>
                     {lastCapture.elementsUnderCircle.length > 0 ? (
                       <ul
+                        data-c2f-playground-elements="true"
                         style={{
                           margin: '2px 0 0',
                           paddingLeft: 18,
-                          maxHeight: 84,
+                          paddingRight: 6,
+                          maxHeight: 108,
                           overflowY: 'auto',
+                          scrollbarWidth: 'thin',
+                          scrollbarColor: 'rgba(255, 255, 255, 0.16) transparent',
                         }}
                       >
                         {lastCapture.elementsUnderCircle.map((el, idx) => (
