@@ -106,7 +106,7 @@ export const MAX_OVERLAY_SCREEN_RATIO = 1.5;
 export const NATIVE_DOCK_KEYBOARD_GAP = 24;
 export const NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION = 24;
 export const NATIVE_DOCK_ANIM_DURATION_MS = 220;
-export const NATIVE_DOCK_REVEAL_FALLBACK_MS = 350;
+export const NATIVE_DOCK_REVEAL_FALLBACK_MS = 600;
 export const NATIVE_DOCK_REVEAL_SLIDE_PX = 20;
 
 export interface ViewShotModuleLike {

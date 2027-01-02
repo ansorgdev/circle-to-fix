@@ -285,7 +285,7 @@ async function loadViewShot(): Promise<ViewShotModuleLike | null> {
   return null;
 }
 
-function waitForCaptureFrame(rn: ReactNativeModule): Promise<void> {
+function waitForCaptureFrame(_rn: ReactNativeModule): Promise<void> {
   return new Promise<void>((resolve) => {
     let finished = false;
     const done = () => {
@@ -293,21 +293,14 @@ function waitForCaptureFrame(rn: ReactNativeModule): Promise<void> {
       finished = true;
       resolve();
     };
-    const schedulePaintDelay = () => {
-      if (typeof requestAnimationFrame === 'function') {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          setTimeout(done, 40);
+          setTimeout(done, 16);
         });
-      } else {
-        setTimeout(done, 50);
-      }
-    };
-    if (typeof rn.InteractionManager?.runAfterInteractions === 'function') {
-      rn.InteractionManager.runAfterInteractions(schedulePaintDelay);
-      // Bounded fallback in case an ongoing animation never settles interactions
-      setTimeout(done, 150);
+      });
     } else {
-      schedulePaintDelay();
+      setTimeout(done, 32);
     }
   });
 }
@@ -612,6 +605,7 @@ function NativeFeedbackOverlayInner({
     height: number;
   } | null>(null);
   const prevArmedPillRef = useRef<boolean>(armedPillActive);
+  const pillRepositionedForArmedRef = useRef<boolean>(armedPillActive);
   const reduceMotionRef = useRef<boolean>(false);
   const pillProgressAnimRef = useRef<RNAnimatedValue | null>(null);
   const pillMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
@@ -691,7 +685,10 @@ function NativeFeedbackOverlayInner({
     if (prevArmed === armedPillActive) return;
     prevArmedPillRef.current = armedPillActive;
 
-    if (pillPositionRef.current) {
+    if (
+      pillPositionRef.current &&
+      pillRepositionedForArmedRef.current !== armedPillActive
+    ) {
       const fromSize: NativeSize = prevArmed
         ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
         : { width: idlePillWidthRef.current, height: PILL_HEIGHT };
@@ -710,8 +707,10 @@ function NativeFeedbackOverlayInner({
         bottomOffsetRef.current,
         pillSafeTopRef.current
       );
+      pillPositionRef.current = nextPos;
       setPillPosition(nextPos);
     }
+    pillRepositionedForArmedRef.current = armedPillActive;
 
     const anim = pillProgressAnimRef.current;
     pillMorphRunningRef.current?.stop();
@@ -910,7 +909,10 @@ function NativeFeedbackOverlayInner({
     }
   }, [animateDockBottom, dockAtTop, dockVisible, rn]);
 
+  const prevBottomOffsetRef = useRef<number>(bottomOffset);
   useEffect(() => {
+    if (prevBottomOffsetRef.current === bottomOffset) return;
+    prevBottomOffsetRef.current = bottomOffset;
     if (!dockVisible || dockAtTop || !rn) return;
     const targetBottom = computeNativeDockBottomOffset(
       bottomOffset,
@@ -973,11 +975,18 @@ function NativeFeedbackOverlayInner({
   useEffect(() => {
     if (!rn) return;
     const sub = rn.Dimensions.addEventListener('change', ({ window: win }) => {
-      setScreen({
-        width: win.width,
-        height: win.height,
-        scale: win.scale || 1,
-      });
+      const nextScale = win.scale || 1;
+      setScreen((prev) =>
+        Math.round(prev.width) === Math.round(win.width) &&
+        Math.round(prev.height) === Math.round(win.height) &&
+        prev.scale === nextScale
+          ? prev
+          : {
+              width: win.width,
+              height: win.height,
+              scale: nextScale,
+            }
+      );
     });
     return () => {
       sub?.remove?.();
@@ -1148,6 +1157,23 @@ function NativeFeedbackOverlayInner({
         JSON.stringify({ armed: armedPillActiveRef.current })
     );
     if (armedPillActiveRef.current) {
+      if (pillPositionRef.current) {
+        const box = resolveSafeOverlaySize(
+          overlaySizeRef.current,
+          screenRef.current
+        );
+        const nextPos = repositionPillForSizeChange(
+          pillPositionRef.current,
+          { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE },
+          { width: idlePillWidthRef.current, height: PILL_HEIGHT },
+          box,
+          bottomOffsetRef.current,
+          pillSafeTopRef.current
+        );
+        pillPositionRef.current = nextPos;
+        pillRepositionedForArmedRef.current = false;
+        setPillPosition(nextPos);
+      }
       clearAll();
       return;
     }
@@ -1157,6 +1183,23 @@ function NativeFeedbackOverlayInner({
         'Missing react-native-svg — install react-native-svg to draw feedback circles.'
       );
       return;
+    }
+    if (pillPositionRef.current) {
+      const box = resolveSafeOverlaySize(
+        overlaySizeRef.current,
+        screenRef.current
+      );
+      const nextPos = repositionPillForSizeChange(
+        pillPositionRef.current,
+        { width: idlePillWidthRef.current, height: PILL_HEIGHT },
+        { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE },
+        box,
+        bottomOffsetRef.current,
+        pillSafeTopRef.current
+      );
+      pillPositionRef.current = nextPos;
+      pillRepositionedForArmedRef.current = true;
+      setPillPosition(nextPos);
     }
     setArmed(true);
   }, [clearAll, setArmed, showToast]);
@@ -1299,6 +1342,10 @@ function NativeFeedbackOverlayInner({
         })
     );
 
+    const savedStrokes = strokesRef.current;
+    const savedNote = note;
+    let clearedAfterCapture = false;
+
     try {
       // Lazily load react-native-view-shot before hiding chrome
       const viewShot = await loadViewShot();
@@ -1311,18 +1358,17 @@ function NativeFeedbackOverlayInner({
         return;
       }
 
-      // Hide overlay chrome (pill/dock/toast) once for the entire capture+send
-      // cycle while keeping red SVG strokes visible so the dock never flickers
-      // or re-focuses TextInput between capture and POST completion.
-      setCapturing(true);
-
-      // Dismiss keyboard after hiding chrome so the dock does not visibly jump
-      // down while the keyboard slides out before the screenshot.
+      // Dismiss keyboard while dock stays stationary (keyboardDidHide is
+      // ignored while savingRef is true) so the dock does not vanish long
+      // before the circle is cleared.
       if (keyboardHeightRef.current > 0) {
         rn.Keyboard.dismiss();
-        await new Promise<void>((resolve) => setTimeout(resolve, 160));
+        await new Promise<void>((resolve) => setTimeout(resolve, 140));
       }
 
+      // Hide overlay chrome for the brief capture shutter only while keeping
+      // the red SVG strokes visible in the screenshot.
+      setCapturing(true);
       await waitForCaptureFrame(rn);
 
       let imageDataUrl: string | null = null;
@@ -1353,6 +1399,17 @@ function NativeFeedbackOverlayInner({
         );
       }
 
+      // Clear strokes, note, and armed state immediately after capture so the
+      // drawn circle never lingers on screen while the network request runs.
+      clearedAfterCapture = true;
+      strokesRef.current = [];
+      activeStrokeRef.current = null;
+      setStrokes([]);
+      setActiveStroke(null);
+      setNote('');
+      setArmed(false);
+      setCapturing(false);
+
       let appState: Record<string, unknown> | null = null;
       if (getAppState) {
         try {
@@ -1370,8 +1427,8 @@ function NativeFeedbackOverlayInner({
       const payload = buildNativeFeedbackPayload({
         imageDataUrl,
         captureError,
-        note,
-        strokes: strokesRef.current,
+        note: savedNote,
+        strokes: savedStrokes,
         screen,
         platform: rn.Platform.OS,
         appState,
@@ -1379,7 +1436,6 @@ function NativeFeedbackOverlayInner({
 
       if (onCapture) {
         await onCapture(payload);
-        clearAll();
         showToast(
           'ok',
           captureError
@@ -1429,7 +1485,6 @@ function NativeFeedbackOverlayInner({
       }
 
       const idLabel = `#${result.id ?? '?'}`;
-      clearAll();
 
       if (result.forwardedToT3) {
         showToast(
@@ -1452,6 +1507,11 @@ function NativeFeedbackOverlayInner({
         );
       }
     } catch (err) {
+      if (clearedAfterCapture) {
+        strokesRef.current = savedStrokes;
+        setStrokes(savedStrokes);
+        setNote(savedNote);
+      }
       const msg = err instanceof Error ? err.message : 'Failed to save';
       const lower = msg.toLowerCase();
       const isNetworkError =
@@ -1484,13 +1544,13 @@ function NativeFeedbackOverlayInner({
       setSaving(false);
     }
   }, [
-    clearAll,
     endpoint,
     getAppState,
     note,
     onCapture,
     rn,
     screen,
+    setArmed,
     showToast,
     token,
   ]);
@@ -1531,20 +1591,21 @@ function NativeFeedbackOverlayInner({
     height: currentPillSize.height,
   };
 
+  const pillBgColor = 'rgba(14, 14, 18, 0.92)';
+
   const armedChipVisualStyle = {
     width: PILL_ARMED_SIZE,
     height: PILL_ARMED_SIZE,
     borderRadius: PILL_ARMED_SIZE / 2,
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
-    backgroundColor: 'rgba(14, 14, 18, 0.94)',
+    backgroundColor: pillBgColor,
     borderWidth: 2,
     borderColor: '#FF2D55',
     shadowColor: '#000000',
     shadowOpacity: 0.5,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 6 },
-    elevation: 12,
   };
 
   const idlePillVisualStyle = {
@@ -1554,7 +1615,7 @@ function NativeFeedbackOverlayInner({
     alignItems: 'center' as const,
     justifyContent: 'flex-start' as const,
     gap: 7,
-    backgroundColor: 'rgba(14, 14, 18, 0.92)',
+    backgroundColor: pillBgColor,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.2)',
     borderRadius: 999,
@@ -1742,7 +1803,11 @@ function NativeFeedbackOverlayInner({
       justifyContent: 'center' as const,
       borderWidth: 2,
       borderColor: '#FF2D55',
-      backgroundColor: 'transparent',
+      backgroundColor: pillBgColor,
+      shadowColor: '#000000',
+      shadowOpacity: 0.5,
+      shadowRadius: 12,
+      shadowOffset: { width: 0, height: 6 },
       transform: [
         {
           translateX: pillProgressAnim.interpolate({
@@ -1766,21 +1831,6 @@ function NativeFeedbackOverlayInner({
           }),
         },
       ],
-    };
-
-    const armedFillStyle = {
-      ...StyleSheet.absoluteFillObject,
-      borderRadius: PILL_ARMED_SIZE / 2,
-      backgroundColor: 'rgba(14, 14, 18, 0.94)',
-      shadowColor: '#000000',
-      shadowOpacity: 0.5,
-      shadowRadius: 12,
-      shadowOffset: { width: 0, height: 6 },
-      opacity: pillProgressAnim.interpolate({
-        inputRange: [0, 0.35, 1],
-        outputRange: [0, 1, 1],
-        extrapolate: 'clamp',
-      }),
     };
 
     // Keeps the red ring visually ~2.2px thick at scale = 14/44 and fades out
@@ -1845,7 +1895,6 @@ function NativeFeedbackOverlayInner({
           </Text>
         </AnimatedView>
         <AnimatedView style={growingCircleStyle}>
-          <AnimatedView style={armedFillStyle} />
           <AnimatedView style={idleRingWeightOverlayStyle} />
           <AnimatedView style={xGlyphStyle}>{centeredCrossIcon}</AnimatedView>
         </AnimatedView>
