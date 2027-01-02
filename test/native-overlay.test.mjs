@@ -7,6 +7,7 @@ import { createFeedbackServer } from '../scripts/feedback-server.mjs';
 import {
   MAX_OVERLAY_SCREEN_RATIO,
   NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION,
+  NATIVE_DOCK_ANIM_DURATION_MS,
   NATIVE_DOCK_KEYBOARD_GAP,
   NATIVE_DRAW_PAN_CONFIG,
   PILL_ARMED_SIZE,
@@ -16,6 +17,7 @@ import {
   PILL_HEIGHT,
   PILL_IDLE_DEFAULT_WIDTH,
   PILL_IDLE_RING_CENTER_X,
+  PILL_IDLE_RING_SIZE,
   PILL_SAFE_TOP,
   appendStrokePoint,
   buildNativeDrawPanGesture,
@@ -24,6 +26,7 @@ import {
   clampPillPosition,
   computeDefaultPillPosition,
   computeNativeDockBottomOffset,
+  computeNativeDockLift,
   computeNormalizedBounds,
   computePillMorphOriginOffset,
   computeStrokeBounds,
@@ -34,10 +37,12 @@ import {
   readNativeEnvEndpoint,
   readNativeEnvToken,
   repositionPillForSizeChange,
+  resolveDockAnimationDuration,
   resolvePillDragStartPosition,
   resolveSafeOverlaySize,
   resolveViewShotModule,
   sanitizeWindowSize,
+  shouldUpdateDockLift,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
 import {
@@ -805,5 +810,48 @@ describe('native movable & collapsible pill helpers', () => {
       computePillMorphOriginOffset({ x: Number.NaN, y: 0 }, { x: 100, y: 0 }),
       0
     );
+    // Idle ring scales cleanly into armed chip
+    assert.ok(PILL_IDLE_RING_SIZE > 0 && PILL_IDLE_RING_SIZE < PILL_ARMED_SIZE);
+  });
+
+  it('computes native dock translateY lift preserving exact keyboard clearance', () => {
+    assert.deepEqual(computeNativeDockLift(0, 0, 'android'), {
+      baseBottom: 20,
+      targetBottom: 20,
+      lift: 0,
+      translateY: 0,
+    });
+
+    const androidLift = computeNativeDockLift(0, 310, 'android');
+    assert.equal(androidLift.baseBottom, 20);
+    assert.equal(
+      androidLift.targetBottom,
+      310 + NATIVE_DOCK_KEYBOARD_GAP + NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION
+    );
+    assert.equal(androidLift.baseBottom - androidLift.translateY, androidLift.targetBottom);
+    assert.equal(androidLift.lift, androidLift.targetBottom - androidLift.baseBottom);
+
+    const iosLift = computeNativeDockLift(48, 310, 'ios');
+    assert.equal(iosLift.baseBottom, 68);
+    assert.equal(iosLift.targetBottom, 310 + NATIVE_DOCK_KEYBOARD_GAP);
+    assert.equal(iosLift.baseBottom - iosLift.translateY, iosLift.targetBottom);
+  });
+
+  it('deduplicates redundant keyboard dock lift updates and resolves animation durations', () => {
+    assert.equal(shouldUpdateDockLift(338, 338), false);
+    assert.equal(shouldUpdateDockLift(338, 339), false);
+    assert.equal(shouldUpdateDockLift(338, 340), true);
+    assert.equal(shouldUpdateDockLift(338, 0), true);
+    assert.equal(shouldUpdateDockLift(1, 0), true);
+    assert.equal(shouldUpdateDockLift(0, 0), false);
+    assert.equal(shouldUpdateDockLift(0, Number.NaN), false);
+    assert.equal(shouldUpdateDockLift(0, -10), false);
+
+    assert.equal(resolveDockAnimationDuration(undefined, false), NATIVE_DOCK_ANIM_DURATION_MS);
+    assert.equal(resolveDockAnimationDuration(0, false), NATIVE_DOCK_ANIM_DURATION_MS);
+    assert.equal(resolveDockAnimationDuration(250, false), 250);
+    assert.equal(resolveDockAnimationDuration(100, false), 180);
+    assert.equal(resolveDockAnimationDuration(450, false), 260);
+    assert.equal(resolveDockAnimationDuration(250, true), 0);
   });
 });

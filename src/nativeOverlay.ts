@@ -96,12 +96,18 @@ export const PILL_SAFE_TOP = 56;
 export const PILL_DEFAULT_BOTTOM = 20;
 export const PILL_HEIGHT = 44;
 export const PILL_IDLE_DEFAULT_WIDTH = 96;
+export const PILL_IDLE_RING_SIZE = 14;
 export const PILL_IDLE_RING_CENTER_X = 19;
 export const PILL_ARMED_SIZE = 44;
+export const PILL_ARM_ANIM_DURATION_MS = 220;
+export const PILL_DISARM_ANIM_DURATION_MS = 200;
 export const PILL_DRAG_SLOP_PX = 8;
 export const MAX_OVERLAY_SCREEN_RATIO = 1.5;
 export const NATIVE_DOCK_KEYBOARD_GAP = 24;
 export const NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION = 24;
+export const NATIVE_DOCK_ANIM_DURATION_MS = 220;
+export const NATIVE_DOCK_REVEAL_FALLBACK_MS = 260;
+export const NATIVE_DOCK_REVEAL_SLIDE_PX = 20;
 
 export interface ViewShotModuleLike {
   captureScreen: (options?: {
@@ -456,6 +462,75 @@ export function computeNativeDockBottomOffset(
     return safeKeyboard + NATIVE_DOCK_KEYBOARD_GAP + androidCushion;
   }
   return safeBase + 20;
+}
+
+export interface NativeDockLiftMetrics {
+  baseBottom: number;
+  targetBottom: number;
+  lift: number;
+  translateY: number;
+}
+
+/**
+ * Computes the resting `bottom` offset and native-driver `translateY` lift for
+ * the note dock so it glides smoothly above the keyboard without layout jumps
+ * while preserving the exact clearance of `computeNativeDockBottomOffset`.
+ */
+export function computeNativeDockLift(
+  baseBottomOffset: number,
+  keyboardHeight: number,
+  platform: string = 'unknown'
+): NativeDockLiftMetrics {
+  const baseBottom = computeNativeDockBottomOffset(baseBottomOffset, 0, platform);
+  const targetBottom = computeNativeDockBottomOffset(
+    baseBottomOffset,
+    keyboardHeight,
+    platform
+  );
+  const lift = Math.max(0, targetBottom - baseBottom);
+  return {
+    baseBottom,
+    targetBottom,
+    lift,
+    translateY: lift === 0 ? 0 : -lift,
+  };
+}
+
+/**
+ * Deduplicates redundant keyboard / layout events that target the same dock
+ * lift within `thresholdPx`, while always allowing a settle back to `0`.
+ */
+export function shouldUpdateDockLift(
+  currentLift: number,
+  nextLift: number,
+  thresholdPx: number = 2
+): boolean {
+  if (!Number.isFinite(nextLift) || nextLift < 0) return false;
+  if (!Number.isFinite(currentLift)) return true;
+  if (nextLift === 0 && currentLift !== 0) return true;
+  const safeThreshold =
+    Number.isFinite(thresholdPx) && thresholdPx > 0 ? thresholdPx : 1;
+  return Math.abs(nextLift - currentLift) >= safeThreshold;
+}
+
+/**
+ * Resolves the timing duration (ms) for dock keyboard transitions, clamping
+ * platform keyboard durations into a crisp 180–260 ms window and honoring
+ * reduced motion.
+ */
+export function resolveDockAnimationDuration(
+  eventDurationMs?: number | null,
+  reduceMotion: boolean = false
+): number {
+  if (reduceMotion) return 0;
+  if (
+    typeof eventDurationMs === 'number' &&
+    Number.isFinite(eventDurationMs) &&
+    eventDurationMs > 0
+  ) {
+    return Math.round(Math.min(260, Math.max(180, eventDurationMs)));
+  }
+  return NATIVE_DOCK_ANIM_DURATION_MS;
 }
 
 /**
