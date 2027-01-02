@@ -4,6 +4,7 @@ import {
   TOUCH_MIN_STROKE_DISTANCE_PX,
   WEB_TOAST_DOCK_GAP_PX,
   clientToPagePoint,
+  computeAnchoredStrokeSvgTransform,
   computeNoteTextareaMaxHeight,
   computeSafeAreaBottomCss,
   computeSafeAreaTopCss,
@@ -461,6 +462,25 @@ describe('page-anchored stroke coordinate math', () => {
       viewport
     );
     assert.equal(emptySpaceChosen, null);
+  });
+
+  it('computes synchronous SVG group transforms matching anchored and fallback coordinates', () => {
+    assert.equal(
+      computeAnchoredStrokeSvgTransform({
+        scroll: { x: 0, y: 120 },
+        anchorRect: { left: 200, top: 300, width: 160, height: 44 },
+        currentAnchorRect: { left: 300, top: 280, width: 200, height: 55 },
+      }),
+      'translate(300, 280) scale(1.25, 1.25)'
+    );
+    assert.equal(
+      computeAnchoredStrokeSvgTransform({
+        scroll: { x: 12, y: 180 },
+        anchorRect: null,
+        currentAnchorRect: null,
+      }),
+      'translate(-12, -180)'
+    );
   });
 });
 

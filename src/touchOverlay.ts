@@ -354,6 +354,35 @@ export function selectBestAnchorCandidate<T>(
 }
 
 /**
+ * Computes the SVG `transform` attribute string for a committed stroke group so
+ * DOM updates can be applied synchronously inside `ResizeObserver` / `resize` /
+ * `scroll` callbacks before paint (zero rAF / React re-render ghost frame).
+ *
+ * Matches `resolveAnchoredStrokeClientPoints` identically:
+ * - Anchored strokes render their draw-time `localPoints` and transform via
+ *   `translate(currentRect.left, currentRect.top) scale(scaleX, scaleY)`.
+ * - Unanchored strokes render their `pagePoints` and transform via
+ *   `translate(-scroll.x, -scroll.y)`.
+ */
+export function computeAnchoredStrokeSvgTransform(input: {
+  scroll: ScrollOffset;
+  anchorRect?: AnchorRectLike | null;
+  currentAnchorRect?: AnchorRectLike | null;
+}): string {
+  const { scroll, anchorRect, currentAnchorRect } = input;
+  if (isValidAnchorRect(anchorRect) && isValidAnchorRect(currentAnchorRect)) {
+    const rawScaleX = currentAnchorRect.width / anchorRect.width;
+    const rawScaleY = currentAnchorRect.height / anchorRect.height;
+    const scaleX = Math.max(0.25, Math.min(4, rawScaleX));
+    const scaleY = Math.max(0.25, Math.min(4, rawScaleY));
+    return `translate(${currentAnchorRect.left}, ${currentAnchorRect.top}) scale(${scaleX}, ${scaleY})`;
+  }
+  const sx = sanitizeScrollValue(scroll.x);
+  const sy = sanitizeScrollValue(scroll.y);
+  return `translate(${-sx}, ${-sy})`;
+}
+
+/**
  * Resolves a committed stroke's current viewport-relative client points so
  * drawn circles stay locked to their target element across page scroll,
  * inner container scroll, browser zoom (Ctrl+/-), and window resize.

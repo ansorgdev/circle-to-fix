@@ -33,6 +33,7 @@ import {
   StrokeAnchorSnapshot,
   TOUCH_MIN_STROKE_DISTANCE_PX,
   clientToPagePoint,
+  computeAnchoredStrokeSvgTransform,
   computeNoteTextareaMaxHeight,
   computeSafeAreaBottomCss,
   computeSafeAreaTopCss,
@@ -340,7 +341,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-function strokeToSvgPath(stroke: Stroke): string {
+function strokeToSvgPath(stroke: ReadonlyArray<Point>): string {
   if (stroke.length === 0) return '';
   if (stroke.length === 1) {
     const p = stroke[0];
@@ -983,10 +984,6 @@ export function WebFeedbackOverlay({
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window === 'undefined' ? 1280 : window.innerWidth
   );
-  const [scrollOffset, setScrollOffset] = useState<ScrollOffset>(() =>
-    readWindowScroll()
-  );
-  const [layoutTick, setLayoutTick] = useState(0);
   const [dockHeight, setDockHeight] = useState<number>(0);
   const [viewportMetrics, setViewportMetrics] = useState(() => {
     if (typeof window === 'undefined') {
@@ -1015,6 +1012,9 @@ export function WebFeedbackOverlay({
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const committedStrokeGroupRefs = useRef<Array<SVGGElement | null>>([]);
+  const activeStrokeGroupRef = useRef<SVGGElement | null>(null);
+  const targetClipRectRef = useRef<SVGRectElement | null>(null);
   const noteDockRef = useRef<HTMLDivElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const touchPillContentRef = useRef<HTMLDivElement | null>(null);
@@ -1415,44 +1415,69 @@ export function WebFeedbackOverlay({
 
   const hasAnyStrokes = strokes.length > 0 || activeStroke !== null;
 
-  useEffect(() => {
-    if (!enabled || !hasAnyStrokes || typeof window === 'undefined') return;
-    let rafId: number | null = null;
-    const scheduleSync = () => {
-      if (rafId !== null) return;
-      const commit = () => {
-        rafId = null;
-        const latest = readWindowScroll();
-        setScrollOffset((prev) =>
-          prev.x === latest.x && prev.y === latest.y ? prev : latest
-        );
-        setLayoutTick((t) => (t + 1) % 1000000);
-      };
-      if (typeof window.requestAnimationFrame === 'function') {
-        rafId = window.requestAnimationFrame(commit);
-      } else {
-        commit();
+  const syncStrokeTransformsDom = useCallback(() => {
+    const scroll = readWindowScroll();
+    const list = strokesRef.current;
+    for (let i = 0; i < list.length; i++) {
+      const g = committedStrokeGroupRefs.current[i];
+      if (!g) continue;
+      const entry = list[i];
+      let currentRect: AnchorRectLike | null = null;
+      if (entry.anchor && entry.anchor.element.isConnected) {
+        const r = entry.anchor.element.getBoundingClientRect();
+        currentRect = { left: r.left, top: r.top, width: r.width, height: r.height };
       }
-    };
-    scheduleSync();
-    // Capture-phase passive scroll catches both window scroll and inner scroll containers;
-    // resize + visualViewport listeners catch browser zoom (Ctrl+/-) and window resize.
-    window.addEventListener('scroll', scheduleSync, {
+      const transform = computeAnchoredStrokeSvgTransform({
+        scroll,
+        anchorRect: entry.anchor?.rect ?? null,
+        currentAnchorRect: currentRect,
+      });
+      if (g.getAttribute('transform') !== transform) {
+        g.setAttribute('transform', transform);
+      }
+    }
+    if (activeStrokeGroupRef.current) {
+      const activeTransform = `translate(${-scroll.x}, ${-scroll.y})`;
+      if (activeStrokeGroupRef.current.getAttribute('transform') !== activeTransform) {
+        activeStrokeGroupRef.current.setAttribute('transform', activeTransform);
+      }
+    }
+    const clipRectEl = targetClipRectRef.current;
+    const targetEl = targetRef?.current ?? null;
+    if (clipRectEl && targetEl) {
+      const r = targetEl.getBoundingClientRect();
+      clipRectEl.setAttribute('x', String(r.left));
+      clipRectEl.setAttribute('y', String(r.top));
+      clipRectEl.setAttribute('width', String(Math.max(0, r.width)));
+      clipRectEl.setAttribute('height', String(Math.max(0, r.height)));
+    }
+  }, [targetRef]);
+
+  useLayoutEffect(() => {
+    if (!enabled || !hasAnyStrokes || typeof window === 'undefined') return;
+    // Apply synchronously before first paint and whenever ResizeObserver,
+    // resize, visualViewport, or scroll fires so browser zoom never flashes
+    // a stale-position frame.
+    syncStrokeTransformsDom();
+    window.addEventListener('scroll', syncStrokeTransformsDom, {
       passive: true,
       capture: true,
     });
-    window.addEventListener('resize', scheduleSync, { passive: true });
+    window.addEventListener('resize', syncStrokeTransformsDom, { passive: true });
     const vv = window.visualViewport;
-    vv?.addEventListener('resize', scheduleSync);
-    vv?.addEventListener('scroll', scheduleSync);
+    vv?.addEventListener('resize', syncStrokeTransformsDom);
+    vv?.addEventListener('scroll', syncStrokeTransformsDom);
 
     let anchorRo: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      anchorRo = new ResizeObserver(scheduleSync);
+      anchorRo = new ResizeObserver(syncStrokeTransformsDom);
       for (const s of strokes) {
         if (s.anchor?.element && s.anchor.element.isConnected) {
           anchorRo.observe(s.anchor.element);
         }
+      }
+      if (document.documentElement) {
+        anchorRo.observe(document.documentElement);
       }
       if (document.body) {
         anchorRo.observe(document.body);
@@ -1460,16 +1485,13 @@ export function WebFeedbackOverlay({
     }
 
     return () => {
-      window.removeEventListener('scroll', scheduleSync, true);
-      window.removeEventListener('resize', scheduleSync);
-      vv?.removeEventListener('resize', scheduleSync);
-      vv?.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('scroll', syncStrokeTransformsDom, true);
+      window.removeEventListener('resize', syncStrokeTransformsDom);
+      vv?.removeEventListener('resize', syncStrokeTransformsDom);
+      vv?.removeEventListener('scroll', syncStrokeTransformsDom);
       anchorRo?.disconnect();
-      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
-        window.cancelAnimationFrame(rafId);
-      }
     };
-  }, [enabled, hasAnyStrokes, strokes]);
+  }, [enabled, hasAnyStrokes, strokes, syncStrokeTransformsDom]);
 
   useLayoutEffect(() => {
     if (strokes.length > 0) {
@@ -1529,9 +1551,6 @@ export function WebFeedbackOverlay({
       }
       isDrawingRef.current = true;
       const scroll = readWindowScroll();
-      setScrollOffset((prev) =>
-        prev.x === scroll.x && prev.y === scroll.y ? prev : scroll
-      );
       setActiveStroke([
         clientToPagePoint({ x: e.clientX, y: e.clientY }, scroll),
       ]);
@@ -1866,18 +1885,21 @@ export function WebFeedbackOverlay({
     ]
   );
 
-  const allStrokes = useMemo(() => {
-    void layoutTick;
-    const resolvedCommitted = resolveCommittedStrokesToClient(
-      strokes,
-      scrollOffset
-    );
-    if (!activeStroke) return resolvedCommitted;
-    const resolvedActive = activeStroke.map((pt) =>
-      pageToClientPoint(pt, scrollOffset)
-    );
-    return [...resolvedCommitted, resolvedActive];
-  }, [activeStroke, layoutTick, scrollOffset, strokes]);
+  const committedStrokePaths = useMemo(
+    () =>
+      strokes.map((entry) => ({
+        entry,
+        d: strokeToSvgPath(
+          entry.anchor ? entry.anchor.localPoints : entry.pagePoints
+        ),
+      })),
+    [strokes]
+  );
+
+  const activeStrokePath = useMemo(
+    () => (activeStroke ? strokeToSvgPath(activeStroke) : ''),
+    [activeStroke]
+  );
 
   const dockAtTop = dockPosition === 'top';
 
@@ -1950,13 +1972,14 @@ export function WebFeedbackOverlay({
       {(() => {
         const targetEl = targetRef?.current ?? null;
         const targetClipRect =
-          targetEl && allStrokes.length > 0
+          targetEl && hasAnyStrokes
             ? targetEl.getBoundingClientRect()
             : null;
         const targetClipRadius =
           targetEl && targetClipRect && typeof window !== 'undefined'
             ? parseFloat(window.getComputedStyle(targetEl).borderRadius) || 0
             : 0;
+        const renderScroll = readWindowScroll();
         return (
           <svg
             ref={svgRef}
@@ -1978,6 +2001,7 @@ export function WebFeedbackOverlay({
               <defs>
                 <clipPath id="c2f-target-clip">
                   <rect
+                    ref={targetClipRectRef}
                     x={targetClipRect.left}
                     y={targetClipRect.top}
                     width={Math.max(0, targetClipRect.width)}
@@ -1989,10 +2013,31 @@ export function WebFeedbackOverlay({
               </defs>
             )}
             <g clipPath={targetClipRect ? 'url(#c2f-target-clip)' : undefined}>
-              {allStrokes.map((stroke, idx) => {
-                const d = strokeToSvgPath(stroke);
+              {committedStrokePaths.map(({ entry, d }, idx) => {
+                if (!d) return null;
+                let currentRect: AnchorRectLike | null = null;
+                if (entry.anchor && entry.anchor.element.isConnected) {
+                  const r = entry.anchor.element.getBoundingClientRect();
+                  currentRect = {
+                    left: r.left,
+                    top: r.top,
+                    width: r.width,
+                    height: r.height,
+                  };
+                }
+                const initialTransform = computeAnchoredStrokeSvgTransform({
+                  scroll: renderScroll,
+                  anchorRect: entry.anchor?.rect ?? null,
+                  currentAnchorRect: currentRect,
+                });
                 return (
-                  <g key={idx}>
+                  <g
+                    key={idx}
+                    ref={(el) => {
+                      committedStrokeGroupRefs.current[idx] = el;
+                    }}
+                    transform={initialTransform}
+                  >
                     <path
                       d={d}
                       fill="none"
@@ -2000,6 +2045,7 @@ export function WebFeedbackOverlay({
                       strokeWidth={7}
                       strokeLinecap="round"
                       strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
                     />
                     <path
                       d={d}
@@ -2008,10 +2054,34 @@ export function WebFeedbackOverlay({
                       strokeWidth={3.5}
                       strokeLinecap="round"
                       strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
                     />
                   </g>
                 );
               })}
+              {activeStrokePath ? (
+                <g
+                  ref={activeStrokeGroupRef}
+                  transform={`translate(${-renderScroll.x}, ${-renderScroll.y})`}
+                >
+                  <path
+                    d={activeStrokePath}
+                    fill="none"
+                    stroke="rgba(0, 0, 0, 0.55)"
+                    strokeWidth={7}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d={activeStrokePath}
+                    fill="none"
+                    stroke="#FF2D55"
+                    strokeWidth={3.5}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              ) : null}
             </g>
           </svg>
         );
