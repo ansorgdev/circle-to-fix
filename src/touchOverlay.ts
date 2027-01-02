@@ -188,3 +188,96 @@ export function computeNoteTextareaMaxHeight(
   }
   return Math.min(320, Math.max(120, Math.round(safeHeight * 0.4)));
 }
+
+export interface ScrollOffset {
+  x: number;
+  y: number;
+}
+
+function sanitizeScrollValue(v: number): number {
+  return Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * Converts a viewport-relative client point (`clientX`, `clientY`) into a
+ * document-anchored page point so drawn circles move with page content on scroll.
+ */
+export function clientToPagePoint(
+  client: StrokePoint,
+  scroll: ScrollOffset
+): StrokePoint {
+  return {
+    x: client.x + sanitizeScrollValue(scroll.x),
+    y: client.y + sanitizeScrollValue(scroll.y),
+  };
+}
+
+/**
+ * Converts a document-anchored page point back into viewport-relative client
+ * coordinates for a given scroll offset.
+ */
+export function pageToClientPoint(
+  page: StrokePoint,
+  scroll: ScrollOffset
+): StrokePoint {
+  return {
+    x: page.x - sanitizeScrollValue(scroll.x),
+    y: page.y - sanitizeScrollValue(scroll.y),
+  };
+}
+
+/**
+ * Converts an array of page-anchored strokes into viewport-relative client
+ * strokes at the given scroll offset (used when capturing viewport screenshots
+ * and inspecting DOM elements under the circle).
+ */
+export function pageStrokesToClientStrokes(
+  strokes: ReadonlyArray<ReadonlyArray<StrokePoint>>,
+  scroll: ScrollOffset
+): StrokePoint[][] {
+  const sx = sanitizeScrollValue(scroll.x);
+  const sy = sanitizeScrollValue(scroll.y);
+  return strokes.map((stroke) =>
+    stroke.map((pt) => ({
+      x: pt.x - sx,
+      y: pt.y - sy,
+    }))
+  );
+}
+
+export const WEB_TOAST_DOCK_GAP_PX = 16;
+
+/**
+ * Computes the CSS `bottom` offset (px) for web confirmation/error toasts so
+ * they sit cleanly above the note dock card (never crowding or overlapping the
+ * input, even when multiline), or rest cleanly near the bottom when no dock is open.
+ */
+export function computeWebToastBottomPx(input: {
+  hasBottomDock: boolean;
+  dockBottomPx: number;
+  dockHeightPx?: number;
+  bottomOffset?: number;
+  isCompact?: boolean;
+}): number {
+  const safeBottomOffset =
+    typeof input.bottomOffset === 'number' &&
+    Number.isFinite(input.bottomOffset) &&
+    input.bottomOffset > 0
+      ? Math.round(input.bottomOffset)
+      : 0;
+  if (!input.hasBottomDock) {
+    return safeBottomOffset + 26;
+  }
+  const safeDockBottom =
+    Number.isFinite(input.dockBottomPx) && input.dockBottomPx >= 0
+      ? Math.round(input.dockBottomPx)
+      : safeBottomOffset + (input.isCompact ? 16 : 22);
+  const minDockHeight = input.isCompact ? 116 : 108;
+  const measuredHeight =
+    typeof input.dockHeightPx === 'number' &&
+    Number.isFinite(input.dockHeightPx) &&
+    input.dockHeightPx > 0
+      ? Math.ceil(input.dockHeightPx)
+      : minDockHeight;
+  return safeDockBottom + Math.max(measuredHeight, minDockHeight) + WEB_TOAST_DOCK_GAP_PX;
+}

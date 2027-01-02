@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   TOUCH_MIN_STROKE_DISTANCE_PX,
+  WEB_TOAST_DOCK_GAP_PX,
+  clientToPagePoint,
   computeNoteTextareaMaxHeight,
   computeSafeAreaBottomCss,
   computeSafeAreaTopCss,
   computeVisualViewportMetrics,
+  computeWebToastBottomPx,
   isSignificantStroke,
+  pageStrokesToClientStrokes,
+  pageToClientPoint,
   shouldShowTouchTrigger,
 } from '../src/touchOverlay.ts';
 
@@ -291,5 +296,93 @@ describe('safe-area and textarea height helpers', () => {
     assert.equal(computeNoteTextareaMaxHeight(350, true), 112);
     assert.equal(computeNoteTextareaMaxHeight(150, true), 72);
     assert.equal(computeNoteTextareaMaxHeight(900, true), 220);
+  });
+});
+
+describe('page-anchored stroke coordinate math', () => {
+  it('converts client points to page coordinates and back across scroll offsets', () => {
+    // Drawn at client (120, 240) when scrolled to (0, 300) -> page (120, 540)
+    const pagePt = clientToPagePoint({ x: 120, y: 240 }, { x: 0, y: 300 });
+    assert.deepEqual(pagePt, { x: 120, y: 540 });
+
+    // User scrolls down another 150px (to y=450) -> element & stroke appear 150px higher in viewport
+    const shiftedClient = pageToClientPoint(pagePt, { x: 0, y: 450 });
+    assert.deepEqual(shiftedClient, { x: 120, y: 90 });
+
+    // Scrolling back to original scroll restores exact original client coords
+    assert.deepEqual(pageToClientPoint(pagePt, { x: 0, y: 300 }), {
+      x: 120,
+      y: 240,
+    });
+  });
+
+  it('keeps multi-stroke points consistent when scrolling during or after drawing', () => {
+    // Stroke started at scrollY=100, extended after scrolling to scrollY=160
+    const p1 = clientToPagePoint({ x: 50, y: 200 }, { x: 10, y: 100 });
+    const p2 = clientToPagePoint({ x: 80, y: 140 }, { x: 10, y: 160 });
+    assert.deepEqual(p1, { x: 60, y: 300 });
+    assert.deepEqual(p2, { x: 90, y: 300 }); // Same horizontal line in document space!
+
+    // Convert to viewport client coordinates at capture time (scrollX=10, scrollY=220)
+    const viewportStrokes = pageStrokesToClientStrokes([[p1, p2]], {
+      x: 10,
+      y: 220,
+    });
+    assert.deepEqual(viewportStrokes, [
+      [
+        { x: 50, y: 80 },
+        { x: 80, y: 80 },
+      ],
+    ]);
+
+    // Gracefully handles non-finite scroll values
+    assert.deepEqual(
+      clientToPagePoint({ x: 10, y: 20 }, { x: Number.NaN, y: Number.POSITIVE_INFINITY }),
+      { x: 10, y: 20 }
+    );
+  });
+});
+
+describe('computeWebToastBottomPx', () => {
+  it('places toast near bottom when no bottom dock is open', () => {
+    assert.equal(
+      computeWebToastBottomPx({
+        hasBottomDock: false,
+        dockBottomPx: 22,
+        bottomOffset: 0,
+      }),
+      26
+    );
+    assert.equal(
+      computeWebToastBottomPx({
+        hasBottomDock: false,
+        dockBottomPx: 62,
+        bottomOffset: 48,
+      }),
+      74
+    );
+  });
+
+  it('clears the note dock card with a consistent gap even as multiline dock height grows', () => {
+    // Single-line dock at bottom=22, measured height=104 (clamped to min 108) -> 22 + 108 + 16 = 146
+    const singleLine = computeWebToastBottomPx({
+      hasBottomDock: true,
+      dockBottomPx: 22,
+      dockHeightPx: 104,
+      bottomOffset: 0,
+      isCompact: false,
+    });
+    assert.equal(singleLine, 22 + 108 + WEB_TOAST_DOCK_GAP_PX);
+    assert.ok(singleLine >= 22 + 104 + WEB_TOAST_DOCK_GAP_PX);
+
+    // Tall multiline dock (height=180) -> toast lifts cleanly above it without overlapping
+    const multiLine = computeWebToastBottomPx({
+      hasBottomDock: true,
+      dockBottomPx: 22,
+      dockHeightPx: 180,
+      bottomOffset: 0,
+      isCompact: false,
+    });
+    assert.equal(multiLine, 22 + 180 + WEB_TOAST_DOCK_GAP_PX);
   });
 });

@@ -27,12 +27,16 @@ import {
 } from './designContext';
 import { DeviceFrameContext } from './frameContext';
 import {
+  ScrollOffset,
   TOUCH_MIN_STROKE_DISTANCE_PX,
+  clientToPagePoint,
   computeNoteTextareaMaxHeight,
   computeSafeAreaBottomCss,
   computeSafeAreaTopCss,
   computeVisualViewportMetrics,
+  computeWebToastBottomPx,
   isSignificantStroke,
+  pageStrokesToClientStrokes,
   shouldShowTouchTrigger,
 } from './touchOverlay';
 import {
@@ -102,6 +106,17 @@ function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(
     navigator.platform || navigator.userAgent || ''
   );
+}
+
+function readWindowScroll(): ScrollOffset {
+  if (typeof window === 'undefined') return { x: 0, y: 0 };
+  const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+  const x = window.scrollX || docEl?.scrollLeft || 0;
+  const y = window.scrollY || docEl?.scrollTop || 0;
+  return {
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : 0,
+  };
 }
 
 declare const process:
@@ -833,6 +848,10 @@ export function WebFeedbackOverlay({
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window === 'undefined' ? 1280 : window.innerWidth
   );
+  const [scrollOffset, setScrollOffset] = useState<ScrollOffset>(() =>
+    readWindowScroll()
+  );
+  const [dockHeight, setDockHeight] = useState<number>(0);
   const [viewportMetrics, setViewportMetrics] = useState(() => {
     if (typeof window === 'undefined') {
       return { keyboardInset: 0, topOffset: 0, visualHeight: 800 };
@@ -860,6 +879,8 @@ export function WebFeedbackOverlay({
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const strokeGroupRef = useRef<SVGGElement | null>(null);
+  const noteDockRef = useRef<HTMLDivElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const touchPillContentRef = useRef<HTMLDivElement | null>(null);
   const touchPillMountedRef = useRef(false);
@@ -1257,11 +1278,71 @@ export function WebFeedbackOverlay({
     };
   }, []);
 
+  const hasAnyStrokes = strokes.length > 0 || activeStroke !== null;
+
+  useEffect(() => {
+    if (!enabled || !hasAnyStrokes || typeof window === 'undefined') return;
+    let rafId: number | null = null;
+    const syncScroll = () => {
+      const next = readWindowScroll();
+      if (strokeGroupRef.current) {
+        strokeGroupRef.current.setAttribute(
+          'transform',
+          `translate(${-next.x}, ${-next.y})`
+        );
+      }
+      if (rafId !== null) return;
+      const commit = () => {
+        rafId = null;
+        const latest = readWindowScroll();
+        setScrollOffset((prev) =>
+          prev.x === latest.x && prev.y === latest.y ? prev : latest
+        );
+      };
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(commit);
+      } else {
+        commit();
+      }
+    };
+    syncScroll();
+    window.addEventListener('scroll', syncScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', syncScroll);
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [enabled, hasAnyStrokes]);
+
   useLayoutEffect(() => {
     if (strokes.length > 0) {
       resizeNoteInput(noteInputRef.current);
+      const dockEl = noteDockRef.current;
+      if (dockEl) {
+        const h = Math.ceil(dockEl.offsetHeight);
+        if (h > 0) {
+          setDockHeight((prev) => (prev === h ? prev : h));
+        }
+      }
+    } else {
+      setDockHeight(0);
     }
   }, [note, resizeNoteInput, strokes.length, viewportMetrics.visualHeight, viewportWidth]);
+
+  useEffect(() => {
+    if (strokes.length === 0 || typeof ResizeObserver === 'undefined') return;
+    const dockEl = noteDockRef.current;
+    if (!dockEl) return;
+    const ro = new ResizeObserver(() => {
+      const h = Math.ceil(dockEl.offsetHeight);
+      if (h > 0) {
+        setDockHeight((prev) => (prev === h ? prev : h));
+      }
+    });
+    ro.observe(dockEl);
+    return () => ro.disconnect();
+  }, [strokes.length]);
 
   const canDraw = shortcutHeld || isArmed;
 
@@ -1291,7 +1372,13 @@ export function WebFeedbackOverlay({
         // ignore if pointer capture is unsupported
       }
       isDrawingRef.current = true;
-      setActiveStroke([{ x: e.clientX, y: e.clientY }]);
+      const scroll = readWindowScroll();
+      setScrollOffset((prev) =>
+        prev.x === scroll.x && prev.y === scroll.y ? prev : scroll
+      );
+      setActiveStroke([
+        clientToPagePoint({ x: e.clientX, y: e.clientY }, scroll),
+      ]);
     },
     [canDraw, strokes.length, targetRef]
   );
@@ -1313,13 +1400,14 @@ export function WebFeedbackOverlay({
           y = Math.max(rect.top + padY, Math.min(rect.bottom - padY, y));
         }
       }
+      const pagePt = clientToPagePoint({ x, y }, readWindowScroll());
       setActiveStroke((prev) => {
-        if (!prev || prev.length === 0) return [{ x, y }];
+        if (!prev || prev.length === 0) return [pagePt];
         const last = prev[prev.length - 1];
-        const dx = x - last.x;
-        const dy = y - last.y;
+        const dx = pagePt.x - last.x;
+        const dy = pagePt.y - last.y;
         if (dx * dx + dy * dy < 9) return prev;
-        return [...prev, { x, y }];
+        return [...prev, pagePt];
       });
     },
     [targetRef]
@@ -1387,7 +1475,11 @@ export function WebFeedbackOverlay({
           await waitForVisualViewportSettle(200);
         }
 
-        const bounds = computeBounds(strokes);
+        const viewportStrokes = pageStrokesToClientStrokes(
+          strokes,
+          readWindowScroll()
+        );
+        const bounds = computeBounds(viewportStrokes);
         const elementsUnderCircle = bounds
           ? collectElementsInBounds(bounds, undefined, undefined, {
               pierceIframes: compositeIframes,
@@ -1402,7 +1494,7 @@ export function WebFeedbackOverlay({
         let imageDataUrl: string | null = null;
         let captureError: string | null = null;
         try {
-          imageDataUrl = await captureAnnotatedPng(strokes, {
+          imageDataUrl = await captureAnnotatedPng(viewportStrokes, {
             compositeIframes,
           });
         } catch (captureErr) {
@@ -1654,6 +1746,19 @@ export function WebFeedbackOverlay({
   }
 
   const isCompact = viewportWidth < 520;
+  const dockBottomPx =
+    bottomOffset > 0
+      ? bottomOffset + (isCompact ? 12 : 14)
+      : isCompact
+        ? 16
+        : 22;
+  const toastBottomPx = computeWebToastBottomPx({
+    hasBottomDock: hasStrokes && !dockAtTop,
+    dockBottomPx,
+    dockHeightPx: dockHeight,
+    bottomOffset,
+    isCompact,
+  });
 
   return (
     <div
@@ -1716,29 +1821,34 @@ export function WebFeedbackOverlay({
               </defs>
             )}
             <g clipPath={targetClipRect ? 'url(#c2f-target-clip)' : undefined}>
-              {allStrokes.map((stroke, idx) => {
-                const d = strokeToSvgPath(stroke);
-                return (
-                  <g key={idx}>
-                    <path
-                      d={d}
-                      fill="none"
-                      stroke="rgba(0, 0, 0, 0.55)"
-                      strokeWidth={7}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d={d}
-                      fill="none"
-                      stroke="#FF2D55"
-                      strokeWidth={3.5}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </g>
-                );
-              })}
+              <g
+                ref={strokeGroupRef}
+                transform={`translate(${-scrollOffset.x}, ${-scrollOffset.y})`}
+              >
+                {allStrokes.map((stroke, idx) => {
+                  const d = strokeToSvgPath(stroke);
+                  return (
+                    <g key={idx}>
+                      <path
+                        d={d}
+                        fill="none"
+                        stroke="rgba(0, 0, 0, 0.55)"
+                        strokeWidth={7}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <path
+                        d={d}
+                        fill="none"
+                        stroke="#FF2D55"
+                        strokeWidth={3.5}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </g>
+                  );
+                })}
+              </g>
             </g>
           </svg>
         );
@@ -1991,12 +2101,6 @@ export function WebFeedbackOverlay({
           ? `${Math.max(8, dockRadiusPx - dockPadding)}px`
           : '10px';
         const actionMinHeight = isCoarsePointer ? 40 : 34;
-        const dockBottomPx =
-          bottomOffset > 0
-            ? bottomOffset + (isCompact ? 12 : 14)
-            : isCompact
-              ? 16
-              : 22;
         const dockMorphFromCorner = !dockAtTop && isArmed;
         const dockOrigin = dockMorphFromCorner
           ? touchTriggerPosition === 'bottom-left'
@@ -2010,6 +2114,7 @@ export function WebFeedbackOverlay({
         const sendShortcutLabel = isMacPlatform() ? '⌘↵' : 'Ctrl+↵';
         return (
         <div
+          ref={noteDockRef}
           data-c2f-note-dock="true"
           style={{
             position: 'fixed',
@@ -2320,12 +2425,11 @@ export function WebFeedbackOverlay({
       {/* Confirmation / error toast */}
       {toast && (
         <div
+          data-c2f-toast="true"
           style={{
             position: 'fixed',
             bottom: computeSafeAreaBottomCss(
-              hasStrokes && !dockAtTop
-                ? bottomOffset + (isCompact ? 124 : 118)
-                : bottomOffset + 26,
+              toastBottomPx,
               viewportMetrics.keyboardInset
             ),
             left: '50%',
