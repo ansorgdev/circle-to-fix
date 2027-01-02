@@ -538,7 +538,9 @@ export function resolveDockAnimationDuration(
  * `keyboardDidShow` / `keyboardWillShow` event so the note dock can be
  * pre-positioned above the keyboard in layout coordinates before `TextInput`
  * focuses — preventing Android `adjustPan` from shifting the app content or
- * double-lifting the dock. Reuses `lastKnownKeyboardHeight` once observed.
+ * double-lifting the dock. Uses a slightly conservative 40% estimate on cold
+ * start (clamped to 300–400pt) so tall Android keyboards never overlap the
+ * input on first open, and reuses `lastKnownKeyboardHeight` once observed.
  */
 export function estimateInitialKeyboardHeight(
   screenHeight: number,
@@ -552,7 +554,7 @@ export function estimateInitialKeyboardHeight(
   }
   const safeHeight =
     Number.isFinite(screenHeight) && screenHeight > 0 ? screenHeight : 844;
-  return Math.round(Math.min(360, Math.max(280, safeHeight * 0.36)));
+  return Math.round(Math.min(400, Math.max(300, safeHeight * 0.4)));
 }
 
 /**

@@ -195,8 +195,10 @@ interface ResolvedGestureHandlerModule {
 let cachedRN: ReactNativeModule | null = null;
 let cachedSvg: ResolvedSvgModule | null = null;
 let cachedRNGH: ResolvedGestureHandlerModule | null = null;
+let cachedViewShot: ViewShotModuleLike | null = null;
 let rnghLoadPromise: Promise<ResolvedGestureHandlerModule | null> | null = null;
 let svgLoadPromise: Promise<ResolvedSvgModule | null> | null = null;
+let viewShotLoadPromise: Promise<ViewShotModuleLike | null> | null = null;
 
 async function loadReactNative(): Promise<ReactNativeModule | null> {
   if (cachedRN) return cachedRN;
@@ -284,14 +286,22 @@ async function loadGestureHandler(): Promise<ResolvedGestureHandlerModule | null
 }
 
 async function loadViewShot(): Promise<ViewShotModuleLike | null> {
-  try {
-    // @ts-expect-error -- optional peer dependency resolved lazily when Save is pressed
-    const mod: unknown = await import('react-native-view-shot');
-    return resolveViewShotModule(mod);
-  } catch {
-    // react-native-view-shot not installed
+  if (cachedViewShot) return cachedViewShot;
+  if (!viewShotLoadPromise) {
+    viewShotLoadPromise = (async () => {
+      try {
+        // @ts-expect-error -- optional peer dependency resolved at runtime in React Native
+        const mod: unknown = await import('react-native-view-shot');
+        return resolveViewShotModule(mod);
+      } catch {
+        // react-native-view-shot not installed
+      }
+      return null;
+    })();
   }
-  return null;
+  const resolved = await viewShotLoadPromise;
+  if (resolved) cachedViewShot = resolved;
+  return resolved;
 }
 
 function waitForCaptureFrame(_rn: ReactNativeModule): Promise<void> {
@@ -303,9 +313,7 @@ function waitForCaptureFrame(_rn: ReactNativeModule): Promise<void> {
       resolve();
     };
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        setTimeout(done, 16);
-      });
+      requestAnimationFrame(done);
     } else {
       setTimeout(done, 16);
     }
@@ -523,6 +531,9 @@ function NativeFeedbackOverlayInner({
         }
       });
     }
+    if (!cachedViewShot) {
+      void loadViewShot();
+    }
   }, [rn, svgMod, rnghMod]);
 
   const [screen, setScreen] = useState<NativeScreenMetrics>(() => {
@@ -561,12 +572,14 @@ function NativeFeedbackOverlayInner({
   const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
   const hasStrokes = strokes.length > 0;
   const canDraw = (isArmed || hasStrokes) && !saving && !capturing;
-  const armedPillActive = isArmed && !hasStrokes;
   // Mount the dock only once the first stroke capture completes so the dock
   // never appears during the initial capture frame; on subsequent recaptures
   // (2nd stroke / Undo), keep the dock mounted but hidden via opacity:0 so
   // TextInput doesn't unmount and bounce the keyboard.
   const dockMounted = hasStrokes && dockRevealed;
+  // Keep the armed ✕ chip state alive until the dock actually mounts so the
+  // chip stays at progress=1 and hands off smoothly into the dock morph.
+  const armedPillActive = isArmed && !dockMounted;
   const dockAtTop = dockPosition === 'top';
 
   const currentPillSize: NativeSize = armedPillActive
@@ -641,6 +654,7 @@ function NativeFeedbackOverlayInner({
   const dockAnimRef = useRef<RNCompositeAnimation | null>(null);
   const dockMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
   const dockRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dockHandoffRafRef = useRef<number | null>(null);
   const noteInputFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noteInputRef = useRef<{ focus?: () => void } | null>(null);
   const lastKeyboardHeightRef = useRef<number>(0);
@@ -830,6 +844,13 @@ function NativeFeedbackOverlayInner({
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
       }
+      if (
+        dockHandoffRafRef.current !== null &&
+        typeof cancelAnimationFrame === 'function'
+      ) {
+        cancelAnimationFrame(dockHandoffRafRef.current);
+        dockHandoffRafRef.current = null;
+      }
       if (noteInputFocusTimerRef.current) {
         clearTimeout(noteInputFocusTimerRef.current);
         noteInputFocusTimerRef.current = null;
@@ -890,6 +911,13 @@ function NativeFeedbackOverlayInner({
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
       }
+      if (
+        dockHandoffRafRef.current !== null &&
+        typeof cancelAnimationFrame === 'function'
+      ) {
+        cancelAnimationFrame(dockHandoffRafRef.current);
+        dockHandoffRafRef.current = null;
+      }
       if (noteInputFocusTimerRef.current) {
         clearTimeout(noteInputFocusTimerRef.current);
         noteInputFocusTimerRef.current = null;
@@ -936,21 +964,37 @@ function NativeFeedbackOverlayInner({
       bottomAnim.setValue(initialBottom);
     }
 
-    const box = resolveSafeOverlaySize(
-      overlaySizeRef.current,
-      screenRef.current
-    );
-    dockMorphStartRef.current = computeDockMorphStartTransform({
-      armedPos: lastArmedPosRef.current,
-      layoutBox: box,
-      dockBottom: initialBottom,
-      dockAtTop,
-    });
+    const focusAfterMorph = () => {
+      if (savingRef.current || !dockMountedRef.current) return;
+      noteInputRef.current?.focus?.();
+      // If no soft keyboard opens (e.g. hardware keyboard), settle cleanly back
+      // to the resting bottom position.
+      if (!dockAtTop && keyboardHeightRef.current === 0) {
+        if (dockRevealTimerRef.current) {
+          clearTimeout(dockRevealTimerRef.current);
+        }
+        dockRevealTimerRef.current = setTimeout(() => {
+          dockRevealTimerRef.current = null;
+          if (dockMountedRef.current && keyboardHeightRef.current === 0) {
+            const baseBottom = computeNativeDockBottomOffset(
+              bottomOffsetRef.current,
+              0,
+              rn.Platform.OS
+            );
+            animateDockBottom(baseBottom);
+          }
+        }, NATIVE_DOCK_REVEAL_FALLBACK_MS);
+      }
+    };
 
     dockMorphRunningRef.current?.stop();
     dockMorphRunningRef.current = null;
     if (reduceMotionRef.current) {
       morphAnim.setValue(1);
+      noteInputFocusTimerRef.current = setTimeout(() => {
+        noteInputFocusTimerRef.current = null;
+        focusAfterMorph();
+      }, 16);
     } else {
       morphAnim.setValue(0);
       const morphComposite = rn.Animated.timing(morphAnim, {
@@ -963,36 +1007,12 @@ function NativeFeedbackOverlayInner({
       morphComposite.start((result) => {
         if (result?.finished) {
           dockMorphRunningRef.current = null;
+          // Wait until the morph transform reaches translateY=0 before calling
+          // focus() so Android adjustPan never sees the EditText translated
+          // down near the bottom of the screen and pans the app behind it.
+          focusAfterMorph();
         }
       });
-    }
-
-    // Focus after layout commits at the pre-lifted position so Android sees
-    // the EditText already clear of the keyboard.
-    noteInputFocusTimerRef.current = setTimeout(
-      () => {
-        noteInputFocusTimerRef.current = null;
-        if (!savingRef.current && dockMountedRef.current) {
-          noteInputRef.current?.focus?.();
-        }
-      },
-      dockAtTop ? 16 : 32
-    );
-
-    // If no soft keyboard opens (e.g. hardware keyboard), settle cleanly back
-    // to the resting bottom position.
-    if (!dockAtTop && keyboardHeightRef.current === 0) {
-      dockRevealTimerRef.current = setTimeout(() => {
-        dockRevealTimerRef.current = null;
-        if (dockMountedRef.current && keyboardHeightRef.current === 0) {
-          const baseBottom = computeNativeDockBottomOffset(
-            bottomOffsetRef.current,
-            0,
-            rn.Platform.OS
-          );
-          animateDockBottom(baseBottom);
-        }
-      }, NATIVE_DOCK_REVEAL_FALLBACK_MS);
     }
   }, [animateDockBottom, dockAtTop, dockMounted, rn]);
 
@@ -1161,6 +1181,13 @@ function NativeFeedbackOverlayInner({
     captureGenRef.current += 1;
     cachedCaptureRef.current = null;
     pendingCaptureRef.current = null;
+    if (
+      dockHandoffRafRef.current !== null &&
+      typeof cancelAnimationFrame === 'function'
+    ) {
+      cancelAnimationFrame(dockHandoffRafRef.current);
+      dockHandoffRafRef.current = null;
+    }
     dockRevealedRef.current = false;
     setDockRevealed(false);
     setCapturing(false);
@@ -1172,6 +1199,58 @@ function NativeFeedbackOverlayInner({
     setArmed(false);
     rn?.Keyboard.dismiss();
   }, [rn, setArmed]);
+
+  const revealDockSmoothly = useCallback(() => {
+    if (!rn || dockRevealedRef.current || strokesRef.current.length === 0) {
+      return;
+    }
+    const isTop = dockAtTopRef.current;
+    const initialKeyboard = isTop
+      ? 0
+      : keyboardHeightRef.current > 0
+        ? keyboardHeightRef.current
+        : estimateInitialKeyboardHeight(
+            screenRef.current.height,
+            lastKeyboardHeightRef.current
+          );
+    const initialBottom = computeNativeDockBottomOffset(
+      bottomOffsetRef.current,
+      initialKeyboard,
+      rn.Platform.OS
+    );
+
+    // Pre-apply the lifted layout bottom and compute the morph start transform
+    // BEFORE mounting DockOuterContainer so the very first render has the
+    // exact pre-lifted position and morph origin (zero frame-1 jump).
+    if (!isTop && dockBottomAnimRef.current) {
+      dockTargetBottomRef.current = initialBottom;
+      dockBottomAnimRef.current.setValue(initialBottom);
+    }
+    const box = resolveSafeOverlaySize(
+      overlaySizeRef.current,
+      screenRef.current
+    );
+    const morphStart = computeDockMorphStartTransform({
+      armedPos: lastArmedPosRef.current,
+      layoutBox: box,
+      dockBottom: initialBottom,
+      dockAtTop: isTop,
+    });
+    dockMorphStartRef.current = morphStart;
+
+    console.log(
+      '[circle-to-fix] dock reveal ' +
+        JSON.stringify({
+          initialKeyboard,
+          cachedKeyboardHeight: lastKeyboardHeightRef.current,
+          initialBottom,
+          morphStart,
+        })
+    );
+
+    dockRevealedRef.current = true;
+    setDockRevealed(true);
+  }, [rn]);
 
   const triggerStrokeCapture = useCallback(
     (reason: 'stroke' | 'undo') => {
@@ -1194,7 +1273,7 @@ function NativeFeedbackOverlayInner({
         let imageDataUrl: string | null = null;
         let captureError: string | null = null;
         try {
-          const viewShot = await loadViewShot();
+          const viewShot = cachedViewShot ?? (await loadViewShot());
           if (!viewShot) {
             captureError =
               'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.';
@@ -1238,8 +1317,19 @@ function NativeFeedbackOverlayInner({
           if (!savingRef.current) {
             setCapturing(false);
             if (!dockRevealedRef.current && strokesRef.current.length > 0) {
-              dockRevealedRef.current = true;
-              setDockRevealed(true);
+              // Wait one animation frame after capture resolves so the armed
+              // chip restores cleanly and the morph runs on an idle UI frame
+              // without hitching against captureScreen.
+              if (typeof requestAnimationFrame === 'function') {
+                dockHandoffRafRef.current = requestAnimationFrame(() => {
+                  dockHandoffRafRef.current = null;
+                  if (captureGenRef.current === gen && !savingRef.current) {
+                    revealDockSmoothly();
+                  }
+                });
+              } else {
+                revealDockSmoothly();
+              }
             }
           }
         }
@@ -1249,7 +1339,7 @@ function NativeFeedbackOverlayInner({
       pendingCaptureRef.current = promise;
       return promise;
     },
-    [rn]
+    [revealDockSmoothly, rn]
   );
 
   const startStroke = useCallback(

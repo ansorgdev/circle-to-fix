@@ -864,13 +864,13 @@ describe('native movable & collapsible pill helpers', () => {
   });
 
   it('estimates initial keyboard height from screen height and reuses last observed height', () => {
-    // Pixel 7 Pro (~891pt tall): 36% = 321pt
-    assert.equal(estimateInitialKeyboardHeight(891, 0), 321);
-    // Short / tall screens clamp cleanly to [280, 360]
-    assert.equal(estimateInitialKeyboardHeight(600, 0), 280);
-    assert.equal(estimateInitialKeyboardHeight(1400, 0), 360);
+    // Pixel 7 Pro (~891pt tall): 40% = 356pt (generous cold-start clearance for Android adjustPan)
+    assert.equal(estimateInitialKeyboardHeight(891, 0), 356);
+    // Short / tall screens clamp cleanly to [300, 400]
+    assert.equal(estimateInitialKeyboardHeight(600, 0), 300);
+    assert.equal(estimateInitialKeyboardHeight(1400, 0), 400);
     // Non-finite screen height falls back safely
-    assert.equal(estimateInitialKeyboardHeight(Number.NaN, 0), Math.round(844 * 0.36));
+    assert.equal(estimateInitialKeyboardHeight(Number.NaN, 0), Math.round(844 * 0.4));
     // Reuses last observed keyboard height once known
     assert.equal(estimateInitialKeyboardHeight(891, 314.6), 315);
   });
