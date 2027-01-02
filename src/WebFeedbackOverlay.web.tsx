@@ -27,7 +27,9 @@ import {
 } from './designContext';
 import { DeviceFrameContext } from './frameContext';
 import {
+  AnchorRectLike,
   ScrollOffset,
+  StrokeAnchorSnapshot,
   TOUCH_MIN_STROKE_DISTANCE_PX,
   clientToPagePoint,
   computeNoteTextareaMaxHeight,
@@ -36,7 +38,8 @@ import {
   computeVisualViewportMetrics,
   computeWebToastBottomPx,
   isSignificantStroke,
-  pageStrokesToClientStrokes,
+  pageToClientPoint,
+  resolveAnchoredStrokeClientPoints,
   shouldShowTouchTrigger,
 } from './touchOverlay';
 import {
@@ -129,6 +132,90 @@ interface Point {
 }
 
 type Stroke = Point[];
+
+interface CommittedStroke {
+  pagePoints: Stroke;
+  anchor: (StrokeAnchorSnapshot & { element: Element }) | null;
+}
+
+function findAnchorElementForClientPoint(
+  cx: number,
+  cy: number
+): { element: Element; rect: AnchorRectLike } | null {
+  if (
+    typeof document === 'undefined' ||
+    typeof document.elementsFromPoint !== 'function'
+  ) {
+    return null;
+  }
+  const elements = document.elementsFromPoint(cx, cy);
+  for (const el of elements) {
+    if (el === document.documentElement || el === document.body) continue;
+    if (el.closest('[data-feedback-ignore="true"]')) continue;
+    const r = el.getBoundingClientRect();
+    if (
+      Number.isFinite(r.left) &&
+      Number.isFinite(r.top) &&
+      Number.isFinite(r.width) &&
+      Number.isFinite(r.height) &&
+      r.width >= 16 &&
+      r.height >= 16
+    ) {
+      return {
+        element: el,
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+      };
+    }
+  }
+  return null;
+}
+
+function createCommittedStroke(
+  pagePoints: Stroke,
+  scroll: ScrollOffset
+): CommittedStroke {
+  const clientPoints = pagePoints.map((pt) => pageToClientPoint(pt, scroll));
+  const bounds = computeBounds([clientPoints]);
+  if (!bounds) {
+    return { pagePoints, anchor: null };
+  }
+  const centerX = bounds.x + bounds.width / 2;
+  const centerY = bounds.y + bounds.height / 2;
+  const found = findAnchorElementForClientPoint(centerX, centerY);
+  if (!found) {
+    return { pagePoints, anchor: null };
+  }
+  return {
+    pagePoints,
+    anchor: {
+      element: found.element,
+      rect: found.rect,
+      localPoints: clientPoints.map((pt) => ({
+        x: pt.x - found.rect.left,
+        y: pt.y - found.rect.top,
+      })),
+    },
+  };
+}
+
+function resolveCommittedStrokesToClient(
+  committed: ReadonlyArray<CommittedStroke>,
+  scroll: ScrollOffset
+): Stroke[] {
+  return committed.map((entry) => {
+    let currentRect: AnchorRectLike | null = null;
+    if (entry.anchor && entry.anchor.element.isConnected) {
+      const r = entry.anchor.element.getBoundingClientRect();
+      currentRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
+    return resolveAnchoredStrokeClientPoints({
+      pagePoints: entry.pagePoints,
+      scroll,
+      anchor: entry.anchor,
+      currentAnchorRect: currentRect,
+    });
+  });
+}
 
 const DEFAULT_FEEDBACK_ENDPOINT = 'http://127.0.0.1:4545/feedback';
 
@@ -830,7 +917,7 @@ export function WebFeedbackOverlay({
     }
     return window.matchMedia('(pointer: coarse)').matches;
   });
-  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [strokes, setStrokes] = useState<CommittedStroke[]>([]);
   const [activeStroke, setActiveStroke] = useState<Stroke | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
@@ -851,6 +938,7 @@ export function WebFeedbackOverlay({
   const [scrollOffset, setScrollOffset] = useState<ScrollOffset>(() =>
     readWindowScroll()
   );
+  const [layoutTick, setLayoutTick] = useState(0);
   const [dockHeight, setDockHeight] = useState<number>(0);
   const [viewportMetrics, setViewportMetrics] = useState(() => {
     if (typeof window === 'undefined') {
@@ -879,7 +967,6 @@ export function WebFeedbackOverlay({
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const strokeGroupRef = useRef<SVGGElement | null>(null);
   const noteDockRef = useRef<HTMLDivElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const touchPillContentRef = useRef<HTMLDivElement | null>(null);
@@ -888,7 +975,7 @@ export function WebFeedbackOverlay({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isDrawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
-  const strokesRef = useRef<Stroke[]>(strokes);
+  const strokesRef = useRef<CommittedStroke[]>(strokes);
   const activeStrokeRef = useRef<Stroke | null>(activeStroke);
   const isArmedRef = useRef<boolean>(isArmed);
   const noteRef = useRef<string>(note);
@@ -1283,14 +1370,7 @@ export function WebFeedbackOverlay({
   useEffect(() => {
     if (!enabled || !hasAnyStrokes || typeof window === 'undefined') return;
     let rafId: number | null = null;
-    const syncScroll = () => {
-      const next = readWindowScroll();
-      if (strokeGroupRef.current) {
-        strokeGroupRef.current.setAttribute(
-          'transform',
-          `translate(${-next.x}, ${-next.y})`
-        );
-      }
+    const scheduleSync = () => {
       if (rafId !== null) return;
       const commit = () => {
         rafId = null;
@@ -1298,6 +1378,7 @@ export function WebFeedbackOverlay({
         setScrollOffset((prev) =>
           prev.x === latest.x && prev.y === latest.y ? prev : latest
         );
+        setLayoutTick((t) => (t + 1) % 1000000);
       };
       if (typeof window.requestAnimationFrame === 'function') {
         rafId = window.requestAnimationFrame(commit);
@@ -1305,10 +1386,22 @@ export function WebFeedbackOverlay({
         commit();
       }
     };
-    syncScroll();
-    window.addEventListener('scroll', syncScroll, { passive: true });
+    scheduleSync();
+    // Capture-phase passive scroll catches both window scroll and inner scroll containers;
+    // resize + visualViewport listeners catch browser zoom (Ctrl+/-) and window resize.
+    window.addEventListener('scroll', scheduleSync, {
+      passive: true,
+      capture: true,
+    });
+    window.addEventListener('resize', scheduleSync, { passive: true });
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', scheduleSync);
+    vv?.addEventListener('scroll', scheduleSync);
     return () => {
-      window.removeEventListener('scroll', syncScroll);
+      window.removeEventListener('scroll', scheduleSync, true);
+      window.removeEventListener('resize', scheduleSync);
+      vv?.removeEventListener('resize', scheduleSync);
+      vv?.removeEventListener('scroll', scheduleSync);
       if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
       }
@@ -1434,7 +1527,11 @@ export function WebFeedbackOverlay({
         strokesRef.current.length === 0 ||
         isSignificantStroke(currentStroke, TOUCH_MIN_STROKE_DISTANCE_PX);
       if (shouldKeep) {
-        setStrokes((existing) => [...existing, currentStroke]);
+        const committed = createCommittedStroke(
+          currentStroke,
+          readWindowScroll()
+        );
+        setStrokes((existing) => [...existing, committed]);
       }
     }
     // Focus the note input right after finishing a circle on non-touch pointers.
@@ -1475,7 +1572,7 @@ export function WebFeedbackOverlay({
           await waitForVisualViewportSettle(200);
         }
 
-        const viewportStrokes = pageStrokesToClientStrokes(
+        const viewportStrokes = resolveCommittedStrokesToClient(
           strokes,
           readWindowScroll()
         );
@@ -1706,10 +1803,18 @@ export function WebFeedbackOverlay({
     ]
   );
 
-  const allStrokes = useMemo(
-    () => (activeStroke ? [...strokes, activeStroke] : strokes),
-    [activeStroke, strokes]
-  );
+  const allStrokes = useMemo(() => {
+    void layoutTick;
+    const resolvedCommitted = resolveCommittedStrokesToClient(
+      strokes,
+      scrollOffset
+    );
+    if (!activeStroke) return resolvedCommitted;
+    const resolvedActive = activeStroke.map((pt) =>
+      pageToClientPoint(pt, scrollOffset)
+    );
+    return [...resolvedCommitted, resolvedActive];
+  }, [activeStroke, layoutTick, scrollOffset, strokes]);
 
   const dockAtTop = dockPosition === 'top';
 
@@ -1821,34 +1926,29 @@ export function WebFeedbackOverlay({
               </defs>
             )}
             <g clipPath={targetClipRect ? 'url(#c2f-target-clip)' : undefined}>
-              <g
-                ref={strokeGroupRef}
-                transform={`translate(${-scrollOffset.x}, ${-scrollOffset.y})`}
-              >
-                {allStrokes.map((stroke, idx) => {
-                  const d = strokeToSvgPath(stroke);
-                  return (
-                    <g key={idx}>
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke="rgba(0, 0, 0, 0.55)"
-                        strokeWidth={7}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke="#FF2D55"
-                        strokeWidth={3.5}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </g>
-                  );
-                })}
-              </g>
+              {allStrokes.map((stroke, idx) => {
+                const d = strokeToSvgPath(stroke);
+                return (
+                  <g key={idx}>
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke="rgba(0, 0, 0, 0.55)"
+                      strokeWidth={7}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke="#FF2D55"
+                      strokeWidth={3.5}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </g>
+                );
+              })}
             </g>
           </svg>
         );

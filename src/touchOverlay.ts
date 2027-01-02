@@ -245,6 +245,74 @@ export function pageStrokesToClientStrokes(
   );
 }
 
+export interface AnchorRectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface StrokeAnchorSnapshot {
+  /** Anchor element's `getBoundingClientRect()` at the time the stroke was drawn. */
+  rect: AnchorRectLike;
+  /** Stroke points stored as `(x - rect.left, y - rect.top)` offsets at draw time. */
+  localPoints: ReadonlyArray<StrokePoint>;
+}
+
+function isValidAnchorRect(
+  rect: AnchorRectLike | null | undefined
+): rect is AnchorRectLike {
+  return Boolean(
+    rect &&
+      Number.isFinite(rect.left) &&
+      Number.isFinite(rect.top) &&
+      Number.isFinite(rect.width) &&
+      Number.isFinite(rect.height) &&
+      rect.width >= 8 &&
+      rect.height >= 8
+  );
+}
+
+/**
+ * Resolves a committed stroke's current viewport-relative client points so
+ * drawn circles stay locked to their target element across page scroll,
+ * inner container scroll, browser zoom (Ctrl+/-), and window resize.
+ *
+ * When a valid live anchor rect is available, maps each draw-time local offset
+ * onto the anchor's current rect (scaling proportionally if the element resized
+ * under zoom/reflow). Otherwise falls back cleanly to page-coordinate anchoring.
+ */
+export function resolveAnchoredStrokeClientPoints(input: {
+  pagePoints: ReadonlyArray<StrokePoint>;
+  scroll: ScrollOffset;
+  anchor?: StrokeAnchorSnapshot | null;
+  currentAnchorRect?: AnchorRectLike | null;
+}): StrokePoint[] {
+  const { pagePoints, scroll, anchor, currentAnchorRect } = input;
+  if (
+    anchor &&
+    anchor.localPoints.length > 0 &&
+    isValidAnchorRect(anchor.rect) &&
+    isValidAnchorRect(currentAnchorRect)
+  ) {
+    const rawScaleX = currentAnchorRect.width / anchor.rect.width;
+    const rawScaleY = currentAnchorRect.height / anchor.rect.height;
+    const scaleX = Math.max(0.25, Math.min(4, rawScaleX));
+    const scaleY = Math.max(0.25, Math.min(4, rawScaleY));
+    return anchor.localPoints.map((pt) => ({
+      x: currentAnchorRect.left + pt.x * scaleX,
+      y: currentAnchorRect.top + pt.y * scaleY,
+    }));
+  }
+
+  const sx = sanitizeScrollValue(scroll.x);
+  const sy = sanitizeScrollValue(scroll.y);
+  return pagePoints.map((pt) => ({
+    x: pt.x - sx,
+    y: pt.y - sy,
+  }));
+}
+
 export const WEB_TOAST_DOCK_GAP_PX = 16;
 
 /**

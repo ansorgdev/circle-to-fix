@@ -12,6 +12,7 @@ import {
   isSignificantStroke,
   pageStrokesToClientStrokes,
   pageToClientPoint,
+  resolveAnchoredStrokeClientPoints,
   shouldShowTouchTrigger,
 } from '../src/touchOverlay.ts';
 
@@ -339,6 +340,77 @@ describe('page-anchored stroke coordinate math', () => {
     assert.deepEqual(
       clientToPagePoint({ x: 10, y: 20 }, { x: Number.NaN, y: Number.POSITIVE_INFINITY }),
       { x: 10, y: 20 }
+    );
+  });
+
+  it('tracks element position and scale across scroll, browser zoom (80%/125%/150%), and window resize', () => {
+    // At 100% zoom, button rect is (200, 300, 160x44); user circles around it
+    const anchor = {
+      rect: { left: 200, top: 300, width: 160, height: 44 },
+      localPoints: [
+        { x: -10, y: -6 },
+        { x: 170, y: 50 },
+      ],
+    };
+    const pagePoints = [
+      { x: 190, y: 294 },
+      { x: 370, y: 350 },
+    ];
+
+    // 1. Scroll down 120px: element moves up 120px, same size
+    assert.deepEqual(
+      resolveAnchoredStrokeClientPoints({
+        pagePoints,
+        scroll: { x: 0, y: 120 },
+        anchor,
+        currentAnchorRect: { left: 200, top: 180, width: 160, height: 44 },
+      }),
+      [
+        { x: 190, y: 174 },
+        { x: 370, y: 230 },
+      ]
+    );
+
+    // 2. Window resize / 80% zoom: centered card shifts right (+100px) and scales 1.25x wider
+    assert.deepEqual(
+      resolveAnchoredStrokeClientPoints({
+        pagePoints,
+        scroll: { x: 0, y: 0 },
+        anchor,
+        currentAnchorRect: { left: 300, top: 280, width: 200, height: 55 },
+      }),
+      [
+        { x: 287.5, y: 272.5 },
+        { x: 512.5, y: 342.5 },
+      ]
+    );
+
+    // 3. 150% zoom: viewport narrows, element shifts left and shrinks to 0.75x
+    assert.deepEqual(
+      resolveAnchoredStrokeClientPoints({
+        pagePoints,
+        scroll: { x: 0, y: 40 },
+        anchor,
+        currentAnchorRect: { left: 80, top: 220, width: 120, height: 33 },
+      }),
+      [
+        { x: 72.5, y: 215.5 },
+        { x: 207.5, y: 257.5 },
+      ]
+    );
+
+    // 4. Disconnected / unmounted anchor falls back cleanly to page-coordinate anchoring
+    assert.deepEqual(
+      resolveAnchoredStrokeClientPoints({
+        pagePoints,
+        scroll: { x: 10, y: 50 },
+        anchor,
+        currentAnchorRect: null,
+      }),
+      [
+        { x: 180, y: 244 },
+        { x: 360, y: 300 },
+      ]
     );
   });
 });

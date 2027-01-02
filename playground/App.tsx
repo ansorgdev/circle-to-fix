@@ -52,7 +52,7 @@ export function App() {
             'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
           display: 'flex',
           flexDirection: 'column',
-          paddingBottom: insideIframe ? 'clamp(16px, 3vh, 28px)' : 96,
+          paddingBottom: insideIframe ? 'clamp(16px, 3vh, 28px)' : 64,
         }}
       >
         <nav
@@ -78,7 +78,7 @@ export function App() {
               margin: '0 auto',
               padding: insideIframe
                 ? `14px ${pagePadX}`
-                : '1rem 2rem',
+                : '0.75rem 2rem',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
@@ -149,21 +149,21 @@ export function App() {
             boxSizing: 'border-box',
             margin: '0 auto',
             paddingInline: pagePadX,
-            paddingBlock: insideIframe ? 0 : 'clamp(36px, 5vh, 68px)',
+            paddingBlock: insideIframe ? 0 : 'clamp(16px, 2.4vh, 28px)',
             flex: insideIframe ? undefined : 1,
             display: 'flex',
             flexDirection: 'column',
             justifyContent: insideIframe ? 'flex-start' : 'center',
             gap: insideIframe
               ? 'clamp(14px, 2.2vh, 22px)'
-              : 'clamp(28px, 3.6vh, 44px)',
+              : 'clamp(14px, 2vh, 22px)',
           }}
         >
           <header
             style={{
               display: 'flex',
               flexDirection: 'column',
-              gap: insideIframe ? 6 : 14,
+              gap: insideIframe ? 6 : 8,
             }}
           >
             <h1
@@ -172,10 +172,10 @@ export function App() {
                 paddingBottom: '0.06em',
                 fontSize: insideIframe
                   ? 'clamp(22px, 2.8vw, 32px)'
-                  : 'clamp(2.25rem, 4vw, 3.625rem)',
+                  : 'clamp(1.85rem, 3vw, 2.6rem)',
                 fontWeight: 800,
                 letterSpacing: '-0.03em',
-                lineHeight: 1.14,
+                lineHeight: 1.12,
                 backgroundImage:
                   'linear-gradient(180deg, #fafafa 35%, #a1a1aa 100%)',
                 WebkitBackgroundClip: 'text',
@@ -190,8 +190,8 @@ export function App() {
                 margin: 0,
                 fontSize: insideIframe
                   ? 'clamp(13.5px, 1.1vw, 15.5px)'
-                  : 'clamp(16px, 1.25vw, 20px)',
-                lineHeight: 1.6,
+                  : 'clamp(14.5px, 1.1vw, 16.5px)',
+                lineHeight: 1.5,
                 color: '#a1a1aa',
               }}
             >
@@ -199,8 +199,8 @@ export function App() {
               <kbd
                 style={{
                   ...kbdStyle,
-                  fontSize: insideIframe ? 12.5 : 14,
-                  padding: insideIframe ? '2px 7px' : '3px 9px',
+                  fontSize: insideIframe ? 12.5 : 13.5,
+                  padding: insideIframe ? '2px 7px' : '2px 8px',
                 }}
               >
                 {isDev && insideIframe ? 'Alt' : 'Shift'}
@@ -217,8 +217,8 @@ export function App() {
                 : 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
               gap: insideIframe
                 ? 'clamp(14px, 2vw, 20px)'
-                : 'clamp(24px, 2.4vw, 36px)',
-              alignItems: 'stretch',
+                : 'clamp(18px, 2vw, 28px)',
+              alignItems: 'start',
             }}
           >
             <section
@@ -227,16 +227,15 @@ export function App() {
               style={{
                 backgroundColor: '#141418',
                 border: '1px solid rgba(255, 255, 255, 0.1)',
-                borderRadius: insideIframe ? 16 : 22,
+                borderRadius: insideIframe ? 16 : 20,
                 padding: insideIframe
                   ? 'clamp(16px, 2.2vw, 24px)'
-                  : 'clamp(28px, 2.6vw, 40px)',
-                minHeight: insideIframe ? undefined : 'clamp(340px, 38vh, 460px)',
+                  : 'clamp(20px, 2vw, 28px)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: insideIframe
                   ? 'clamp(14px, 2vh, 18px)'
-                  : 'clamp(22px, 2.6vh, 28px)',
+                  : 'clamp(16px, 2vh, 22px)',
                 boxSizing: 'border-box',
               }}
             >
@@ -252,7 +251,7 @@ export function App() {
                   style={{
                     fontSize: insideIframe
                       ? 'clamp(15.5px, 1.4vw, 18px)'
-                      : 'clamp(20px, 1.4vw, 25px)',
+                      : 'clamp(18px, 1.3vw, 22px)',
                     letterSpacing: '-0.015em',
                   }}
                 >
@@ -261,9 +260,9 @@ export function App() {
                 <span
                   data-testid="beta-badge"
                   style={{
-                    fontSize: insideIframe ? 12 : 13.5,
+                    fontSize: insideIframe ? 12 : 13,
                     fontWeight: 600,
-                    padding: insideIframe ? '3px 10px' : '5px 13px',
+                    padding: insideIframe ? '3px 10px' : '4px 12px',
                     borderRadius: 999,
                     backgroundColor: 'rgba(244, 63, 94, 0.16)',
                     color: '#fb7185',
@@ -278,8 +277,8 @@ export function App() {
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: insideIframe ? 8 : 12,
-                  fontSize: insideIframe ? 13.5 : 15.5,
+                  gap: insideIframe ? 8 : 8,
+                  fontSize: insideIframe ? 13.5 : 14.5,
                   color: '#a1a1aa',
                 }}
               >
@@ -298,8 +297,8 @@ export function App() {
                     color: '#f4f4f5',
                     border: '1px solid #3f3f46',
                     borderRadius: insideIframe ? 10 : 12,
-                    padding: insideIframe ? '10px 14px' : '14px 18px',
-                    fontSize: insideIframe ? 14.5 : 16.5,
+                    padding: insideIframe ? '10px 14px' : '11px 14px',
+                    fontSize: insideIframe ? 14.5 : 15,
                     outline: 'none',
                   }}
                 />
@@ -310,8 +309,7 @@ export function App() {
                   display: 'flex',
                   alignItems: 'center',
                   flexWrap: 'wrap',
-                  gap: insideIframe ? 10 : 12,
-                  marginTop: 'auto',
+                  gap: insideIframe ? 10 : 10,
                 }}
               >
                 <button
@@ -323,8 +321,8 @@ export function App() {
                     color: '#09090b',
                     border: 'none',
                     borderRadius: insideIframe ? 10 : 12,
-                    padding: insideIframe ? '9px 16px' : '13px 24px',
-                    fontSize: insideIframe ? 14 : 16,
+                    padding: insideIframe ? '9px 16px' : '11px 20px',
+                    fontSize: insideIframe ? 14 : 15,
                     fontWeight: 600,
                     cursor: 'pointer',
                   }}
@@ -343,8 +341,8 @@ export function App() {
                     color: '#d4d4d8',
                     border: '1px solid #3f3f46',
                     borderRadius: insideIframe ? 10 : 12,
-                    padding: insideIframe ? '9px 15px' : '13px 22px',
-                    fontSize: insideIframe ? 14 : 16,
+                    padding: insideIframe ? '9px 15px' : '11px 18px',
+                    fontSize: insideIframe ? 14 : 15,
                     cursor: 'pointer',
                   }}
                 >
@@ -358,13 +356,13 @@ export function App() {
               style={{
                 backgroundColor: '#0e0e12',
                 border: '1px solid rgba(255, 255, 255, 0.1)',
-                borderRadius: insideIframe ? 16 : 22,
+                borderRadius: insideIframe ? 16 : 20,
                 padding: insideIframe
                   ? 'clamp(16px, 2.2vw, 24px)'
-                  : 'clamp(28px, 2.6vw, 40px)',
-                minHeight: insideIframe ? undefined : 'clamp(340px, 38vh, 460px)',
-                fontSize: insideIframe ? 13 : 15,
-                lineHeight: 1.65,
+                  : 'clamp(18px, 1.8vw, 24px)',
+                minHeight: insideIframe ? undefined : 210,
+                fontSize: insideIframe ? 13 : 13.5,
+                lineHeight: 1.5,
                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 display: 'flex',
                 flexDirection: 'column',
@@ -377,7 +375,7 @@ export function App() {
                   justifyContent: 'space-between',
                   flexWrap: 'wrap',
                   gap: 6,
-                  marginBottom: insideIframe ? 12 : 16,
+                  marginBottom: insideIframe ? 10 : 10,
                   color: '#a1a1aa',
                 }}
               >
@@ -390,7 +388,7 @@ export function App() {
               </div>
 
               {lastCapture ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div>
                     <span style={{ color: '#71717a' }}>note: </span>
                     <span>{lastCapture.note || '(empty)'}</span>
@@ -406,7 +404,14 @@ export function App() {
                   <div>
                     <span style={{ color: '#71717a' }}>elements: </span>
                     {lastCapture.elementsUnderCircle.length > 0 ? (
-                      <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                      <ul
+                        style={{
+                          margin: '2px 0 0',
+                          paddingLeft: 18,
+                          maxHeight: 84,
+                          overflowY: 'auto',
+                        }}
+                      >
                         {lastCapture.elementsUnderCircle.map((el, idx) => (
                           <li key={`${el.tag}-${idx}`} style={{ color: '#d4d4d8' }}>
                             &lt;{el.tag}&gt;
@@ -430,11 +435,12 @@ export function App() {
                       alt="Latest captured screenshot"
                       style={{
                         width: '100%',
-                        maxHeight: 260,
+                        maxHeight: 190,
                         objectFit: 'contain',
                         borderRadius: 8,
                         border: '1px solid #27272a',
                         backgroundColor: '#09090b',
+                        marginTop: 2,
                       }}
                     />
                   ) : null}
@@ -453,26 +459,26 @@ export function App() {
                 display: 'flex',
                 alignItems: 'center',
                 flexWrap: 'wrap',
-                gap: 20,
-                paddingTop: 4,
-                fontSize: 14.5,
+                gap: 18,
+                paddingTop: 2,
+                fontSize: 13.5,
                 color: '#71717a',
               }}
             >
               <span>
-                <kbd style={{ ...kbdStyle, fontSize: 13.5, padding: '3px 9px' }}>
+                <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
                   Shift
                 </kbd>{' '}
                 + drag to draw
               </span>
               <span>
-                <kbd style={{ ...kbdStyle, fontSize: 13.5, padding: '3px 9px' }}>
+                <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
                   Enter
                 </kbd>{' '}
                 to save capture
               </span>
               <span>
-                <kbd style={{ ...kbdStyle, fontSize: 13.5, padding: '3px 9px' }}>
+                <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
                   Esc
                 </kbd>{' '}
                 to cancel
