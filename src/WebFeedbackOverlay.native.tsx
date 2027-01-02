@@ -15,6 +15,7 @@ import {
   NativeStroke,
   PILL_ARMED_SIZE,
   PILL_ARM_ANIM_DURATION_MS,
+  PILL_DEFAULT_BOTTOM,
   PILL_DISARM_ANIM_DURATION_MS,
   PILL_DRAG_SLOP_PX,
   PILL_HEIGHT,
@@ -295,12 +296,10 @@ function waitForCaptureFrame(_rn: ReactNativeModule): Promise<void> {
     };
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          setTimeout(done, 16);
-        });
+        setTimeout(done, 16);
       });
     } else {
-      setTimeout(done, 32);
+      setTimeout(done, 16);
     }
   });
 }
@@ -464,6 +463,8 @@ function NativeDrawLayer({
   );
 }
 
+const PILL_BG_COLOR = 'rgba(14, 14, 18, 0.92)';
+
 function NativeFeedbackOverlayInner({
   endpoint,
   token,
@@ -619,6 +620,7 @@ function NativeFeedbackOverlayInner({
   const noteInputFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noteInputRef = useRef<{ focus?: () => void } | null>(null);
   const lastKeyboardHeightRef = useRef<number>(0);
+  const toastOpacityAnimRef = useRef<RNAnimatedValue | null>(null);
   const dockTargetBottomRef = useRef<number>(
     computeNativeDockBottomOffset(bottomOffset, 0, rn?.Platform.OS ?? 'unknown')
   );
@@ -637,6 +639,9 @@ function NativeFeedbackOverlayInner({
     dockBottomAnimRef.current = new rn.Animated.Value(initialBase);
     dockOpacityAnimRef.current = new rn.Animated.Value(0);
     dockTargetBottomRef.current = initialBase;
+  }
+  if (rn?.Animated && !toastOpacityAnimRef.current) {
+    toastOpacityAnimRef.current = new rn.Animated.Value(0);
   }
 
   strokesRef.current = strokes;
@@ -747,6 +752,14 @@ function NativeFeedbackOverlayInner({
     composite.start((result) => {
       if (result?.finished) {
         pillMorphRunningRef.current = null;
+        console.log(
+          '[circle-to-fix] pill morph complete ' +
+            JSON.stringify({
+              armed: armedPillActive,
+              progress: targetValue,
+              bg: PILL_BG_COLOR,
+            })
+        );
       }
     });
   }, [armedPillActive, rn]);
@@ -957,14 +970,33 @@ function NativeFeedbackOverlayInner({
     }
   }, [dismissToast, isArmed]);
 
-  const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
-    setToast({ kind, text });
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => {
-      toastTimerRef.current = null;
-      setToast(null);
-    }, 4500);
-  }, []);
+  const showToast = useCallback(
+    (kind: 'ok' | 'err', text: string) => {
+      console.log(
+        '[circle-to-fix] save toast ' + JSON.stringify({ kind, text })
+      );
+      setToast({ kind, text });
+      const toastOpacity = toastOpacityAnimRef.current;
+      if (toastOpacity && rn?.Animated) {
+        if (reduceMotionRef.current) {
+          toastOpacity.setValue(1);
+        } else {
+          toastOpacity.setValue(0);
+          rn.Animated.timing(toastOpacity, {
+            toValue: 1,
+            duration: 160,
+            useNativeDriver: true,
+          }).start();
+        }
+      }
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast(null);
+      }, 4500);
+    },
+    [rn]
+  );
 
   useEffect(() => {
     return () => {
@@ -1366,8 +1398,9 @@ function NativeFeedbackOverlayInner({
         await new Promise<void>((resolve) => setTimeout(resolve, 140));
       }
 
-      // Hide overlay chrome for the brief capture shutter only while keeping
-      // the red SVG strokes visible in the screenshot.
+      // Hide overlay chrome for the minimal capture shutter while keeping the
+      // red SVG strokes visible in the screenshot.
+      console.log('[circle-to-fix] save dock hide');
       setCapturing(true);
       await waitForCaptureFrame(rn);
 
@@ -1379,8 +1412,11 @@ function NativeFeedbackOverlayInner({
           result: 'base64',
         });
         console.log(
-          '[circle-to-fix] view-shot capture ok ' +
-            JSON.stringify({ bytes: imageDataUrl?.length ?? 0 })
+          '[circle-to-fix] save capture done ' +
+            JSON.stringify({
+              bytes: imageDataUrl?.length ?? 0,
+              error: null,
+            })
         );
       } catch (captureErr) {
         const rawErr =
@@ -1394,13 +1430,15 @@ function NativeFeedbackOverlayInner({
           captureError = rawErr;
         }
         console.warn(
-          '[circle-to-fix] Native screenshot capture failed, saving metadata only:',
-          captureError
+          '[circle-to-fix] save capture done ' +
+            JSON.stringify({ bytes: 0, error: captureError })
         );
       }
 
-      // Clear strokes, note, and armed state immediately after capture so the
-      // drawn circle never lingers on screen while the network request runs.
+      // Clear strokes, note, armed state, and capture flag in one synchronous
+      // batch right after capture so the circle never lingers and the dock
+      // never remounts/flickers during the network request.
+      console.log('[circle-to-fix] save clearAll');
       clearedAfterCapture = true;
       strokesRef.current = [];
       activeStrokeRef.current = null;
@@ -1591,15 +1629,13 @@ function NativeFeedbackOverlayInner({
     height: currentPillSize.height,
   };
 
-  const pillBgColor = 'rgba(14, 14, 18, 0.92)';
-
   const armedChipVisualStyle = {
     width: PILL_ARMED_SIZE,
     height: PILL_ARMED_SIZE,
     borderRadius: PILL_ARMED_SIZE / 2,
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
-    backgroundColor: pillBgColor,
+    backgroundColor: PILL_BG_COLOR,
     borderWidth: 2,
     borderColor: '#FF2D55',
     shadowColor: '#000000',
@@ -1615,7 +1651,7 @@ function NativeFeedbackOverlayInner({
     alignItems: 'center' as const,
     justifyContent: 'flex-start' as const,
     gap: 7,
-    backgroundColor: pillBgColor,
+    backgroundColor: PILL_BG_COLOR,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.2)',
     borderRadius: 999,
@@ -1791,23 +1827,13 @@ function NativeFeedbackOverlayInner({
       }),
     };
 
-    const growingCircleStyle = {
+    const growingWrapperStyle = {
       position: 'absolute' as const,
       left: anchorArmedPos.x,
       top: anchorArmedPos.y,
       zIndex: 2,
       width: PILL_ARMED_SIZE,
       height: PILL_ARMED_SIZE,
-      borderRadius: PILL_ARMED_SIZE / 2,
-      alignItems: 'center' as const,
-      justifyContent: 'center' as const,
-      borderWidth: 2,
-      borderColor: '#FF2D55',
-      backgroundColor: pillBgColor,
-      shadowColor: '#000000',
-      shadowOpacity: 0.5,
-      shadowRadius: 12,
-      shadowOffset: { width: 0, height: 6 },
       transform: [
         {
           translateX: pillProgressAnim.interpolate({
@@ -1831,27 +1857,6 @@ function NativeFeedbackOverlayInner({
           }),
         },
       ],
-    };
-
-    // Keeps the red ring visually ~2.2px thick at scale = 14/44 and fades out
-    // smoothly as the crisp 2px armed chip border takes over. Positioned flush
-    // with the outer 44x44 edge (top/left/right/bottom: -2) so no inner seam
-    // or dot appears on Android.
-    const idleRingWeightOverlayStyle = {
-      position: 'absolute' as const,
-      top: -2,
-      left: -2,
-      right: -2,
-      bottom: -2,
-      borderRadius: PILL_ARMED_SIZE / 2,
-      borderWidth: 7,
-      borderColor: '#FF2D55',
-      backgroundColor: 'transparent',
-      opacity: pillProgressAnim.interpolate({
-        inputRange: [0, 0.5, 1],
-        outputRange: [1, 0, 0],
-        extrapolate: 'clamp',
-      }),
     };
 
     const xGlyphStyle = {
@@ -1894,9 +1899,12 @@ function NativeFeedbackOverlayInner({
             Circle
           </Text>
         </AnimatedView>
-        <AnimatedView style={growingCircleStyle}>
-          <AnimatedView style={idleRingWeightOverlayStyle} />
-          <AnimatedView style={xGlyphStyle}>{centeredCrossIcon}</AnimatedView>
+        <AnimatedView style={growingWrapperStyle}>
+          {/* Plain non-animated View guarantees solid PILL_BG_COLOR + 2px red
+              border at rest on Android Fabric without animated-node bg quirks. */}
+          <View style={armedChipVisualStyle}>
+            <AnimatedView style={xGlyphStyle}>{centeredCrossIcon}</AnimatedView>
+          </View>
         </AnimatedView>
       </View>
     );
@@ -1932,11 +1940,16 @@ function NativeFeedbackOverlayInner({
     elevation: 14,
   };
 
-  const maxToastBottom = Math.max(26, windowBox.height - pillSafeTop - 64);
+  // Fixed, steady toast bottom offset cleanly above the bottom pill row so the
+  // toast never rides up/down with the keyboard or snaps when the dock closes.
   const toastBottom =
-    hasStrokes && !dockAtTop
-      ? Math.min(dockBottom + 132, maxToastBottom)
-      : Math.max(0, Math.round(bottomOffset)) + 26;
+    Math.max(0, Math.round(bottomOffset)) +
+    PILL_DEFAULT_BOTTOM +
+    PILL_HEIGHT +
+    14;
+  const toastOpacityAnim = toastOpacityAnimRef.current;
+  const ToastContainer =
+    AnimatedView && toastOpacityAnim ? AnimatedView : View;
 
   return (
     <View
@@ -2105,21 +2118,6 @@ function NativeFeedbackOverlayInner({
             ref={noteInputRef}
             value={note}
             onChangeText={setNote}
-            onFocus={() => {
-              if (!dockAtTop && keyboardHeightRef.current === 0 && rn) {
-                const est = estimateInitialKeyboardHeight(
-                  screenRef.current.height,
-                  lastKeyboardHeightRef.current
-                );
-                animateDockBottom(
-                  computeNativeDockBottomOffset(
-                    bottomOffsetRef.current,
-                    est,
-                    rn.Platform.OS
-                  )
-                );
-              }
-            }}
             placeholder="What should change?"
             placeholderTextColor="rgba(255, 255, 255, 0.45)"
             multiline
@@ -2237,7 +2235,7 @@ function NativeFeedbackOverlayInner({
 
       {/* Confirmation / error toast (hidden during capture) */}
       {toast && !capturing && (
-        <View
+        <ToastContainer
           pointerEvents="none"
           style={{
             position: 'absolute',
@@ -2245,6 +2243,9 @@ function NativeFeedbackOverlayInner({
             right: 16,
             bottom: toastBottom,
             alignItems: 'center',
+            ...(AnimatedView && toastOpacityAnim
+              ? { opacity: toastOpacityAnim }
+              : {}),
           }}
         >
           <View
@@ -2274,7 +2275,7 @@ function NativeFeedbackOverlayInner({
               {toast.text}
             </Text>
           </View>
-        </View>
+        </ToastContainer>
       )}
     </View>
   );
