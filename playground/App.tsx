@@ -217,7 +217,7 @@ export function App() {
                   padding: insideIframe ? '2px 7px' : '2px 8px',
                 }}
               >
-                {isDev && insideIframe ? 'Alt' : 'Shift'}
+                {isDev ? 'Alt' : 'Shift'}
               </kbd>{' '}
               and drag (or tap <strong>Circle</strong> on touchscreens) to circle any element below.
             </p>
@@ -485,10 +485,18 @@ export function App() {
             >
               <span>
                 <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
-                  Shift
+                  {isDev ? 'Alt' : 'Shift'}
                 </kbd>{' '}
                 + drag to draw
               </span>
+              {isDev && hasFeedbackReceiver ? (
+                <span>
+                  <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
+                    Shift
+                  </kbd>{' '}
+                  + drag for dev feedback
+                </span>
+              ) : null}
               <span>
                 <kbd style={{ ...kbdStyle, fontSize: 12.5, padding: '2px 8px' }}>
                   Enter
@@ -515,9 +523,7 @@ export function App() {
           clicks,
           inputValue,
         })}
-        {...(!hasFeedbackReceiver
-          ? { onCapture: (payload) => setLastCapture(payload) }
-          : {})}
+        onCapture={(payload) => setLastCapture(payload)}
       />
     </WebDeviceFrame>
 
