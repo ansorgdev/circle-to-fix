@@ -150,10 +150,9 @@ export interface WebFeedbackOverlayProps {
   onActiveChange?: (active: boolean) => void;
   /**
    * Controls where the floating note input dock appears after drawing a circle.
-   * - `'auto'` (default): bottom-anchored, flipping to the top if the circle
-   *   extends into the bottom third of the viewport.
+   * - `'auto'` (default): anchored at the bottom (matching native and composer layout).
    * - `'bottom'`: always anchor the note input dock at the bottom.
-   * - `'top'`: always anchor the note input dock at the top.
+   * - `'top'`: opt into anchoring the note input dock at the top.
    */
   dockPosition?: FeedbackDockPosition;
   /**

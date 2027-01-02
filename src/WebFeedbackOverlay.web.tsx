@@ -1619,15 +1619,7 @@ export function WebFeedbackOverlay({
     [activeStroke, strokes]
   );
 
-  const dockAtTop = useMemo(() => {
-    if (dockPosition === 'bottom') return false;
-    if (dockPosition === 'top') return true;
-    if (isArmed) return false;
-    if (typeof window === 'undefined' || strokes.length === 0) return false;
-    const b = computeBounds(strokes);
-    if (!b) return false;
-    return b.y + b.height > window.innerHeight * 0.68;
-  }, [dockPosition, isArmed, strokes]);
+  const dockAtTop = dockPosition === 'top';
 
   const hasStrokes = strokes.length > 0;
   const showTouchTrigger = shouldShowTouchTrigger(
