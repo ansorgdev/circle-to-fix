@@ -12,9 +12,7 @@ import {
   NativeSize,
   NativeStroke,
   PILL_ARMED_SIZE,
-  PILL_DEFAULT_BOTTOM,
   PILL_DRAG_SLOP_PX,
-  PILL_EDGE_MARGIN,
   PILL_HEIGHT,
   PILL_IDLE_DEFAULT_WIDTH,
   PILL_SAFE_TOP,
@@ -818,6 +816,7 @@ function NativeFeedbackOverlayInner({
     console.log(
       '[circle-to-fix] pill drag start ' +
         JSON.stringify({
+          armed: armedPillActiveRef.current,
           start,
           dragged: pillPositionRef.current !== null,
           layoutBox: box,
@@ -1110,20 +1109,13 @@ function NativeFeedbackOverlayInner({
   const dockBottom = computeNativeDockBottomOffset(bottomOffset, keyboardHeight);
   const dockAtTop = dockPosition === 'top';
 
-  const pillAnchorStyle =
-    pillPosition === null
-      ? {
-          position: 'absolute' as const,
-          bottom: Math.max(0, Math.round(bottomOffset)) + PILL_DEFAULT_BOTTOM,
-          ...(touchTriggerPosition === 'bottom-left'
-            ? { left: PILL_EDGE_MARGIN }
-            : { right: PILL_EDGE_MARGIN }),
-        }
-      : {
-          position: 'absolute' as const,
-          left: resolvedPillPos.x,
-          top: resolvedPillPos.y,
-        };
+  const pillAnchorStyle = {
+    position: 'absolute' as const,
+    left: resolvedPillPos.x,
+    top: resolvedPillPos.y,
+    width: currentPillSize.width,
+    height: currentPillSize.height,
+  };
 
   const pillVisualStyle = armedPillActive
     ? {
@@ -1142,18 +1134,17 @@ function NativeFeedbackOverlayInner({
         elevation: 12,
       }
     : {
+        width: idlePillWidth,
         height: PILL_HEIGHT,
-        minWidth: PILL_ARMED_SIZE,
         flexDirection: 'row' as const,
         alignItems: 'center' as const,
         justifyContent: 'center' as const,
-        gap: 8,
+        gap: 7,
         backgroundColor: 'rgba(14, 14, 18, 0.92)',
         borderWidth: 1,
         borderColor: 'rgba(255, 255, 255, 0.2)',
         borderRadius: 999,
-        paddingLeft: 13,
-        paddingRight: 16,
+        paddingHorizontal: 12,
         shadowColor: '#000000',
         shadowOpacity: 0.45,
         shadowRadius: 12,
@@ -1164,6 +1155,7 @@ function NativeFeedbackOverlayInner({
   const pillInnerView = showCornerPill ? (
     <View
       collapsable={false}
+      pointerEvents="box-only"
       accessible
       accessibilityRole="button"
       accessibilityLabel={
@@ -1180,6 +1172,7 @@ function NativeFeedbackOverlayInner({
     >
       {armedPillActive ? (
         <Text
+          allowFontScaling={false}
           style={{
             color: '#FFFFFF',
             fontSize: 18,
@@ -1201,6 +1194,8 @@ function NativeFeedbackOverlayInner({
             }}
           />
           <Text
+            allowFontScaling={false}
+            numberOfLines={1}
             style={{
               color: '#FFFFFF',
               fontSize: 14,
