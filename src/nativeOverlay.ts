@@ -96,9 +96,56 @@ export const PILL_SAFE_TOP = 56;
 export const PILL_DEFAULT_BOTTOM = 20;
 export const PILL_HEIGHT = 44;
 export const PILL_IDLE_DEFAULT_WIDTH = 96;
+export const PILL_IDLE_RING_CENTER_X = 19;
 export const PILL_ARMED_SIZE = 44;
 export const PILL_DRAG_SLOP_PX = 8;
 export const MAX_OVERLAY_SCREEN_RATIO = 1.5;
+export const NATIVE_DOCK_KEYBOARD_GAP = 24;
+export const NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION = 24;
+
+export interface ViewShotModuleLike {
+  captureScreen: (options?: {
+    format?: 'png' | 'jpg' | 'webm' | 'raw';
+    quality?: number;
+    result?: 'tmpfile' | 'base64' | 'zip-base64' | 'data-uri';
+  }) => Promise<string>;
+}
+
+/**
+ * Resolves `captureScreen` from a dynamically imported `react-native-view-shot`
+ * module regardless of bundler interop shape:
+ * - Named export (`mod.captureScreen`) when `mod.default` is the `ViewShot` component
+ * - Default-only namespace object (`mod.default.captureScreen`)
+ */
+export function resolveViewShotModule(mod: unknown): ViewShotModuleLike | null {
+  if (!mod || (typeof mod !== 'object' && typeof mod !== 'function')) {
+    return null;
+  }
+  const record = mod as {
+    captureScreen?: unknown;
+    default?: { captureScreen?: unknown } | null;
+  };
+  if (typeof record.captureScreen === 'function') {
+    return {
+      captureScreen: record.captureScreen.bind(
+        record
+      ) as ViewShotModuleLike['captureScreen'],
+    };
+  }
+  const def = record.default;
+  if (
+    def &&
+    (typeof def === 'object' || typeof def === 'function') &&
+    typeof def.captureScreen === 'function'
+  ) {
+    return {
+      captureScreen: def.captureScreen.bind(
+        def
+      ) as ViewShotModuleLike['captureScreen'],
+    };
+  }
+  return null;
+}
 
 const FALLBACK_WINDOW_WIDTH = 390;
 const FALLBACK_WINDOW_HEIGHT = 844;
@@ -384,11 +431,14 @@ export function normalizePlatform(platform: string | null | undefined): NativePl
 /**
  * Computes the vertical bottom offset for the native note dock so it sits
  * cleanly above the software keyboard when open, or respects `bottomOffset`
- * when closed.
+ * when closed. On Android edge-to-edge, `Keyboard` `endCoordinates.height`
+ * is relative to the window and can omit the system navigation-bar inset, so
+ * an extra cushion is added to keep the dock clear of the keyboard top.
  */
 export function computeNativeDockBottomOffset(
   baseBottomOffset: number,
-  keyboardHeight: number
+  keyboardHeight: number,
+  platform: string = 'unknown'
 ): number {
   const safeBase =
     Number.isFinite(baseBottomOffset) && baseBottomOffset > 0
@@ -399,7 +449,11 @@ export function computeNativeDockBottomOffset(
       ? Math.round(keyboardHeight)
       : 0;
   if (safeKeyboard > 0) {
-    return safeKeyboard + 12;
+    const androidCushion =
+      normalizePlatform(platform) === 'android'
+        ? NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION
+        : 0;
+    return safeKeyboard + NATIVE_DOCK_KEYBOARD_GAP + androidCushion;
   }
   return safeBase + 20;
 }
@@ -827,4 +881,27 @@ export function repositionPillForSizeChange(
     bottomOffset,
     safeTop
   );
+}
+
+/**
+ * Computes the initial horizontal translation offset (in px) so the armed
+ * 44pt chip appears to morph directly out of the red ring icon in the idle
+ * pill before settling at `0` (centered inside its touch target).
+ */
+export function computePillMorphOriginOffset(
+  prevIdlePos: NativePoint | null | undefined,
+  nextArmedPos: NativePoint | null | undefined
+): number {
+  if (
+    !prevIdlePos ||
+    !nextArmedPos ||
+    !Number.isFinite(prevIdlePos.x) ||
+    !Number.isFinite(nextArmedPos.x)
+  ) {
+    return 0;
+  }
+  const idleRingCenterX = prevIdlePos.x + PILL_IDLE_RING_CENTER_X;
+  const armedCenterX = nextArmedPos.x + PILL_ARMED_SIZE / 2;
+  const delta = Math.round(idleRingCenterX - armedCenterX);
+  return Math.max(-64, Math.min(64, delta));
 }

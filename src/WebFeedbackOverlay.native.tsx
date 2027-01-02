@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import {
   PILL_IDLE_DEFAULT_WIDTH,
   PILL_SAFE_TOP,
   RNGHGestureBuilderLike,
+  ViewShotModuleLike,
   appendStrokePoint,
   buildNativeDrawPanGesture,
   buildNativeFeedbackPayload,
@@ -24,6 +26,7 @@ import {
   clampPillPosition,
   computeDefaultPillPosition,
   computeNativeDockBottomOffset,
+  computePillMorphOriginOffset,
   extractGesturePoint,
   finalizeNativeStroke,
   readNativeEnvEndpoint,
@@ -31,6 +34,7 @@ import {
   repositionPillForSizeChange,
   resolvePillDragStartPosition,
   resolveSafeOverlaySize,
+  resolveViewShotModule,
   sanitizeWindowSize,
   strokeToSvgPath,
 } from './nativeOverlay';
@@ -69,6 +73,21 @@ interface RNKeyboardEvent {
   };
 }
 
+interface RNAnimatedValue {
+  setValue: (value: number) => void;
+  stopAnimation?: (callback?: (value: number) => void) => void;
+  interpolate: (config: {
+    inputRange: number[];
+    outputRange: number[] | string[];
+    extrapolate?: 'extend' | 'clamp' | 'identity';
+  }) => unknown;
+}
+
+interface RNCompositeAnimation {
+  start: (callback?: (result: { finished: boolean }) => void) => void;
+  stop: () => void;
+}
+
 interface ReactNativeModule {
   View: React.ComponentType<Record<string, unknown>>;
   Text: React.ComponentType<Record<string, unknown>>;
@@ -103,6 +122,36 @@ interface ReactNativeModule {
   InteractionManager?: {
     runAfterInteractions?: (task: () => void) => { cancel?: () => void };
   };
+  Animated?: {
+    Value: new (value: number) => RNAnimatedValue;
+    View: React.ComponentType<Record<string, unknown>>;
+    Text?: React.ComponentType<Record<string, unknown>>;
+    timing: (
+      value: RNAnimatedValue,
+      config: {
+        toValue: number;
+        duration?: number;
+        easing?: (value: number) => number;
+        useNativeDriver: boolean;
+      }
+    ) => RNCompositeAnimation;
+    parallel: (animations: RNCompositeAnimation[]) => RNCompositeAnimation;
+  };
+  Easing?: {
+    bezier?: (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number
+    ) => (value: number) => number;
+  };
+  AccessibilityInfo?: {
+    isReduceMotionEnabled?: () => Promise<boolean>;
+    addEventListener?: (
+      eventName: string,
+      handler: (enabled: boolean) => void
+    ) => RNEventSubscription | void;
+  };
 }
 
 interface ReactNativeSvgModule {
@@ -110,14 +159,6 @@ interface ReactNativeSvgModule {
   Path?: React.ComponentType<Record<string, unknown>>;
   G?: React.ComponentType<Record<string, unknown>>;
   default?: React.ComponentType<Record<string, unknown>>;
-}
-
-interface ViewShotModule {
-  captureScreen: (options?: {
-    format?: 'png' | 'jpg' | 'webm' | 'raw';
-    quality?: number;
-    result?: 'tmpfile' | 'base64' | 'zip-base64' | 'data-uri';
-  }) => Promise<string>;
 }
 
 interface ResolvedSvgModule {
@@ -225,17 +266,11 @@ async function loadGestureHandler(): Promise<ResolvedGestureHandlerModule | null
   return resolved;
 }
 
-async function loadViewShot(): Promise<ViewShotModule | null> {
+async function loadViewShot(): Promise<ViewShotModuleLike | null> {
   try {
     // @ts-expect-error -- optional peer dependency resolved lazily when Save is pressed
-    const mod = (await import('react-native-view-shot')) as
-      | (ViewShotModule & { default?: ViewShotModule })
-      | null
-      | undefined;
-    const resolved = mod?.default ?? mod;
-    if (resolved && typeof resolved.captureScreen === 'function') {
-      return resolved;
-    }
+    const mod: unknown = await import('react-native-view-shot');
+    return resolveViewShotModule(mod);
   } catch {
     // react-native-view-shot not installed
   }
@@ -567,6 +602,16 @@ function NativeFeedbackOverlayInner({
     height: number;
   } | null>(null);
   const prevArmedPillRef = useRef<boolean>(armedPillActive);
+  const prevResolvedPillPosRef = useRef<NativePoint>(resolvedPillPos);
+  const reduceMotionRef = useRef<boolean>(false);
+  const pillMorphAnimRef = useRef<RNAnimatedValue | null>(null);
+  const pillMorphXAnimRef = useRef<RNAnimatedValue | null>(null);
+  const pillMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
+
+  if (rn?.Animated && !pillMorphAnimRef.current) {
+    pillMorphAnimRef.current = new rn.Animated.Value(1);
+    pillMorphXAnimRef.current = new rn.Animated.Value(0);
+  }
 
   strokesRef.current = strokes;
   activeStrokeRef.current = activeStroke;
@@ -585,11 +630,36 @@ function NativeFeedbackOverlayInner({
   pillSafeTopRef.current = pillSafeTop;
 
   useEffect(() => {
+    if (!rn?.AccessibilityInfo) return;
+    let mounted = true;
+    if (typeof rn.AccessibilityInfo.isReduceMotionEnabled === 'function') {
+      void rn.AccessibilityInfo.isReduceMotionEnabled()
+        .then((enabled) => {
+          if (mounted) reduceMotionRef.current = Boolean(enabled);
+        })
+        .catch(() => {});
+    }
+    const sub = rn.AccessibilityInfo.addEventListener?.(
+      'reduceMotionChanged',
+      (enabled: boolean) => {
+        reduceMotionRef.current = Boolean(enabled);
+      }
+    );
+    return () => {
+      mounted = false;
+      sub?.remove?.();
+    };
+  }, [rn]);
+
+  useLayoutEffect(() => {
     const prevArmed = prevArmedPillRef.current;
     if (prevArmed === armedPillActive) return;
     prevArmedPillRef.current = armedPillActive;
-    setPillPosition((prevPos) => {
-      if (!prevPos) return null;
+
+    const prevPos = prevResolvedPillPosRef.current;
+    let nextPos = resolvedPillPosRef.current;
+
+    if (pillPositionRef.current) {
       const fromSize: NativeSize = prevArmed
         ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
         : { width: idlePillWidthRef.current, height: PILL_HEIGHT };
@@ -600,16 +670,78 @@ function NativeFeedbackOverlayInner({
         overlaySizeRef.current,
         screenRef.current
       );
-      return repositionPillForSizeChange(
-        prevPos,
+      nextPos = repositionPillForSizeChange(
+        pillPositionRef.current,
         fromSize,
         toSize,
         box,
         bottomOffsetRef.current,
         pillSafeTopRef.current
       );
-    });
-  }, [armedPillActive]);
+      setPillPosition(nextPos);
+    }
+
+    const anim = pillMorphAnimRef.current;
+    const xAnim = pillMorphXAnimRef.current;
+    if (!anim || !xAnim || !rn?.Animated) return;
+
+    pillMorphRunningRef.current?.stop();
+    pillMorphRunningRef.current = null;
+
+    if (reduceMotionRef.current) {
+      anim.setValue(1);
+      xAnim.setValue(0);
+      return;
+    }
+
+    const easing =
+      typeof rn.Easing?.bezier === 'function'
+        ? rn.Easing.bezier(0.22, 1, 0.36, 1)
+        : undefined;
+
+    if (armedPillActive) {
+      const originX = computePillMorphOriginOffset(prevPos, nextPos);
+      anim.setValue(0);
+      xAnim.setValue(originX);
+      const composite = rn.Animated.parallel([
+        rn.Animated.timing(anim, {
+          toValue: 1,
+          duration: 220,
+          ...(easing ? { easing } : {}),
+          useNativeDriver: true,
+        }),
+        rn.Animated.timing(xAnim, {
+          toValue: 0,
+          duration: 220,
+          ...(easing ? { easing } : {}),
+          useNativeDriver: true,
+        }),
+      ]);
+      pillMorphRunningRef.current = composite;
+      composite.start();
+    } else {
+      anim.setValue(0);
+      xAnim.setValue(0);
+      const composite = rn.Animated.timing(anim, {
+        toValue: 1,
+        duration: 180,
+        ...(easing ? { easing } : {}),
+        useNativeDriver: true,
+      });
+      pillMorphRunningRef.current = composite;
+      composite.start();
+    }
+  }, [armedPillActive, rn]);
+
+  useEffect(() => {
+    prevResolvedPillPosRef.current = resolvedPillPos;
+  }, [resolvedPillPos]);
+
+  useEffect(() => {
+    return () => {
+      pillMorphRunningRef.current?.stop();
+    };
+  }, []);
 
   const setArmed = useCallback(
     (next: boolean) => {
@@ -655,7 +787,22 @@ function NativeFeedbackOverlayInner({
     const hideEvent = isIOS ? 'keyboardWillHide' : 'keyboardDidHide';
     const showSub = rn.Keyboard.addListener(showEvent, (e) => {
       const h = e?.endCoordinates?.height;
-      setKeyboardHeight(typeof h === 'number' && Number.isFinite(h) ? h : 0);
+      const nextHeight = typeof h === 'number' && Number.isFinite(h) ? h : 0;
+      setKeyboardHeight(nextHeight);
+      if (nextHeight > 0) {
+        console.log(
+          '[circle-to-fix] keyboard show ' +
+            JSON.stringify({
+              platform: rn.Platform.OS,
+              keyboardHeight: nextHeight,
+              dockBottom: computeNativeDockBottomOffset(
+                bottomOffsetRef.current,
+                nextHeight,
+                rn.Platform.OS
+              ),
+            })
+        );
+      }
     });
     const hideSub = rn.Keyboard.addListener(hideEvent, () => {
       setKeyboardHeight(0);
@@ -908,6 +1055,15 @@ function NativeFeedbackOverlayInner({
     setSaving(true);
     const resolvedEndpoint =
       endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
+    const resolvedToken = token ?? readNativeEnvToken();
+    console.log(
+      '[circle-to-fix] save start ' +
+        JSON.stringify({
+          endpoint: resolvedEndpoint,
+          strokes: strokesRef.current.length,
+          hasToken: Boolean(resolvedToken),
+        })
+    );
 
     try {
       // Dismiss keyboard before screenshot so it doesn't cover the app
@@ -919,6 +1075,7 @@ function NativeFeedbackOverlayInner({
       // Lazily load react-native-view-shot inside the capture path
       const viewShot = await loadViewShot();
       if (!viewShot) {
+        console.warn('[circle-to-fix] loadViewShot returned null');
         showToast(
           'err',
           'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.'
@@ -937,6 +1094,10 @@ function NativeFeedbackOverlayInner({
           format: 'png',
           result: 'base64',
         });
+        console.log(
+          '[circle-to-fix] view-shot capture ok ' +
+            JSON.stringify({ bytes: imageDataUrl?.length ?? 0 })
+        );
       } catch (captureErr) {
         const rawErr =
           captureErr instanceof Error
@@ -992,7 +1153,6 @@ function NativeFeedbackOverlayInner({
         return;
       }
 
-      const resolvedToken = token ?? readNativeEnvToken();
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
@@ -1013,6 +1173,16 @@ function NativeFeedbackOverlayInner({
         forwardedToT3?: boolean;
         t3Error?: string;
       } | null;
+
+      console.log(
+        '[circle-to-fix] save response ' +
+          JSON.stringify({
+            status: resp.status,
+            ok: Boolean(resp.ok && result?.ok),
+            id: result?.id ?? null,
+            hasImage: Boolean(imageDataUrl),
+          })
+      );
 
       if (!resp.ok || !result?.ok) {
         const serverMsg =
@@ -1106,13 +1276,22 @@ function NativeFeedbackOverlayInner({
     hasStrokes
   );
   const showCornerPill = !saving && !capturing && (showTouchTrigger || armedPillActive);
-  const dockBottom = computeNativeDockBottomOffset(bottomOffset, keyboardHeight);
+  const dockBottom = computeNativeDockBottomOffset(
+    bottomOffset,
+    keyboardHeight,
+    rn.Platform.OS
+  );
   const dockAtTop = dockPosition === 'top';
 
   const pillAnchorStyle = {
     position: 'absolute' as const,
     left: resolvedPillPos.x,
     top: resolvedPillPos.y,
+    width: currentPillSize.width,
+    height: currentPillSize.height,
+  };
+
+  const pillTouchTargetStyle = {
     width: currentPillSize.width,
     height: currentPillSize.height,
   };
@@ -1152,6 +1331,128 @@ function NativeFeedbackOverlayInner({
         elevation: 10,
       };
 
+  const AnimatedView = rn.Animated?.View;
+  const morphAnim = pillMorphAnimRef.current;
+  const morphXAnim = pillMorphXAnimRef.current;
+  const canAnimatePill = Boolean(AnimatedView && morphAnim && morphXAnim);
+
+  const animatedVisualStyle =
+    canAnimatePill && morphAnim && morphXAnim
+      ? armedPillActive
+        ? {
+            opacity: morphAnim.interpolate({
+              inputRange: [0, 0.25, 1],
+              outputRange: [0.85, 1, 1],
+            }),
+            transform: [
+              { translateX: morphXAnim },
+              {
+                scale: morphAnim.interpolate({
+                  inputRange: [0, 0.72, 1],
+                  outputRange: [0.38, 1.06, 1],
+                }),
+              },
+            ],
+          }
+        : {
+            opacity: morphAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: [0.75, 1],
+            }),
+            transform: [
+              {
+                scaleX: morphAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.82, 1],
+                }),
+              },
+              {
+                scaleY: morphAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.92, 1],
+                }),
+              },
+            ],
+          }
+      : null;
+
+  const animatedArmedIconStyle =
+    canAnimatePill && morphAnim && armedPillActive
+      ? {
+          opacity: morphAnim.interpolate({
+            inputRange: [0, 0.35, 1],
+            outputRange: [0, 0, 1],
+          }),
+          transform: [
+            {
+              scale: morphAnim.interpolate({
+                inputRange: [0, 0.35, 1],
+                outputRange: [0.55, 0.55, 1],
+              }),
+            },
+            {
+              rotate: morphAnim.interpolate({
+                inputRange: [0, 0.35, 1],
+                outputRange: ['-45deg', '-45deg', '0deg'],
+              }),
+            },
+          ],
+        }
+      : null;
+
+  const pillVisualContent = armedPillActive ? (
+    AnimatedView && animatedArmedIconStyle ? (
+      <AnimatedView style={animatedArmedIconStyle}>
+        <Text
+          allowFontScaling={false}
+          style={{
+            color: '#FFFFFF',
+            fontSize: 18,
+            fontWeight: '700',
+            lineHeight: 20,
+          }}
+        >
+          ✕
+        </Text>
+      </AnimatedView>
+    ) : (
+      <Text
+        allowFontScaling={false}
+        style={{
+          color: '#FFFFFF',
+          fontSize: 18,
+          fontWeight: '700',
+          lineHeight: 20,
+        }}
+      >
+        ✕
+      </Text>
+    )
+  ) : (
+    <>
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          borderRadius: 999,
+          borderWidth: 2.25,
+          borderColor: '#FF2D55',
+        }}
+      />
+      <Text
+        allowFontScaling={false}
+        numberOfLines={1}
+        style={{
+          color: '#FFFFFF',
+          fontSize: 14,
+          fontWeight: '600',
+        }}
+      >
+        Circle
+      </Text>
+    </>
+  );
+
   const pillInnerView = showCornerPill ? (
     <View
       collapsable={false}
@@ -1168,43 +1469,14 @@ function NativeFeedbackOverlayInner({
         : pillPanResponder
           ? pillPanResponder.panHandlers
           : {})}
-      style={pillVisualStyle}
+      style={pillTouchTargetStyle}
     >
-      {armedPillActive ? (
-        <Text
-          allowFontScaling={false}
-          style={{
-            color: '#FFFFFF',
-            fontSize: 18,
-            fontWeight: '700',
-            lineHeight: 20,
-          }}
-        >
-          ✕
-        </Text>
+      {AnimatedView && animatedVisualStyle ? (
+        <AnimatedView style={[pillVisualStyle, animatedVisualStyle]}>
+          {pillVisualContent}
+        </AnimatedView>
       ) : (
-        <>
-          <View
-            style={{
-              width: 14,
-              height: 14,
-              borderRadius: 999,
-              borderWidth: 2.25,
-              borderColor: '#FF2D55',
-            }}
-          />
-          <Text
-            allowFontScaling={false}
-            numberOfLines={1}
-            style={{
-              color: '#FFFFFF',
-              fontSize: 14,
-              fontWeight: '600',
-            }}
-          >
-            Circle
-          </Text>
-        </>
+        <View style={pillVisualStyle}>{pillVisualContent}</View>
       )}
     </View>
   ) : null;

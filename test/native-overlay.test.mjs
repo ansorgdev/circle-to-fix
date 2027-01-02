@@ -6,6 +6,8 @@ import { describe, it } from 'node:test';
 import { createFeedbackServer } from '../scripts/feedback-server.mjs';
 import {
   MAX_OVERLAY_SCREEN_RATIO,
+  NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION,
+  NATIVE_DOCK_KEYBOARD_GAP,
   NATIVE_DRAW_PAN_CONFIG,
   PILL_ARMED_SIZE,
   PILL_DEFAULT_BOTTOM,
@@ -13,6 +15,7 @@ import {
   PILL_EDGE_MARGIN,
   PILL_HEIGHT,
   PILL_IDLE_DEFAULT_WIDTH,
+  PILL_IDLE_RING_CENTER_X,
   PILL_SAFE_TOP,
   appendStrokePoint,
   buildNativeDrawPanGesture,
@@ -22,6 +25,7 @@ import {
   computeDefaultPillPosition,
   computeNativeDockBottomOffset,
   computeNormalizedBounds,
+  computePillMorphOriginOffset,
   computeStrokeBounds,
   extractGesturePoint,
   finalizeNativeStroke,
@@ -32,6 +36,7 @@ import {
   repositionPillForSizeChange,
   resolvePillDragStartPosition,
   resolveSafeOverlaySize,
+  resolveViewShotModule,
   sanitizeWindowSize,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
@@ -141,8 +146,47 @@ describe('native env, image, and dock helpers', () => {
   it('computes native dock bottom offset above keyboard or with bottomOffset', () => {
     assert.equal(computeNativeDockBottomOffset(0, 0), 20);
     assert.equal(computeNativeDockBottomOffset(48, 0), 68);
-    assert.equal(computeNativeDockBottomOffset(48, 310), 322);
+    assert.equal(
+      computeNativeDockBottomOffset(48, 310),
+      310 + NATIVE_DOCK_KEYBOARD_GAP
+    );
+    assert.equal(
+      computeNativeDockBottomOffset(48, 310, 'ios'),
+      310 + NATIVE_DOCK_KEYBOARD_GAP
+    );
+    assert.equal(
+      computeNativeDockBottomOffset(48, 310, 'android'),
+      310 + NATIVE_DOCK_KEYBOARD_GAP + NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION
+    );
     assert.equal(computeNativeDockBottomOffset(-10, -5), 20);
+  });
+
+  it('resolves captureScreen from named-export and default-only react-native-view-shot shapes', async () => {
+    // Named export alongside default ViewShot React component (react-native-view-shot@6.x)
+    const ViewShotComponent = function ViewShot() {
+      return null;
+    };
+    const namedCapture = async () => 'named-base64';
+    const namedResolved = resolveViewShotModule({
+      default: ViewShotComponent,
+      captureScreen: namedCapture,
+    });
+    assert.ok(namedResolved);
+    assert.equal(await namedResolved.captureScreen(), 'named-base64');
+
+    // Default-only namespace export
+    const defaultCapture = async () => 'default-base64';
+    const defaultResolved = resolveViewShotModule({
+      default: { captureScreen: defaultCapture },
+    });
+    assert.ok(defaultResolved);
+    assert.equal(await defaultResolved.captureScreen(), 'default-base64');
+
+    // Invalid / missing shapes return null
+    assert.equal(resolveViewShotModule(null), null);
+    assert.equal(resolveViewShotModule(undefined), null);
+    assert.equal(resolveViewShotModule({}), null);
+    assert.equal(resolveViewShotModule({ default: ViewShotComponent }), null);
   });
 
   it('reads EXPO_PUBLIC endpoint and token env vars with expected precedence', () => {
@@ -737,5 +781,29 @@ describe('native movable & collapsible pill helpers', () => {
     );
     assert.equal(expandedNearRight.x, 412 - PILL_EDGE_MARGIN - PILL_IDLE_DEFAULT_WIDTH);
     assert.equal(expandedNearRight.y, 200);
+  });
+
+  it('computes pill morph origin offset from idle red ring center to armed chip center', () => {
+    // Undragged bottom-right: idle x=300 (w=96), armed x=352 (w=44)
+    // ring center = 300 + 19 = 319, armed center = 352 + 22 = 374 -> -55
+    assert.equal(
+      computePillMorphOriginOffset({ x: 300, y: 800 }, { x: 352, y: 800 }),
+      300 + PILL_IDLE_RING_CENTER_X - (352 + PILL_ARMED_SIZE / 2)
+    );
+    // Undragged bottom-left: idle x=16, armed x=16 -> (16 + 19) - (16 + 22) = -3
+    assert.equal(
+      computePillMorphOriginOffset({ x: 16, y: 800 }, { x: 16, y: 800 }),
+      -3
+    );
+    // Clamps extreme deltas and handles missing/non-finite inputs
+    assert.equal(
+      computePillMorphOriginOffset({ x: 0, y: 0 }, { x: 400, y: 0 }),
+      -64
+    );
+    assert.equal(computePillMorphOriginOffset(null, { x: 100, y: 100 }), 0);
+    assert.equal(
+      computePillMorphOriginOffset({ x: Number.NaN, y: 0 }, { x: 100, y: 0 }),
+      0
+    );
   });
 });
