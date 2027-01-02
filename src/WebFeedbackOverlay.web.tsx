@@ -27,6 +27,7 @@ import {
 } from './designContext';
 import { DeviceFrameContext } from './frameContext';
 import {
+  AnchorCandidateLike,
   AnchorRectLike,
   ScrollOffset,
   StrokeAnchorSnapshot,
@@ -40,6 +41,7 @@ import {
   isSignificantStroke,
   pageToClientPoint,
   resolveAnchoredStrokeClientPoints,
+  selectBestAnchorCandidate,
   shouldShowTouchTrigger,
 } from './touchOverlay';
 import {
@@ -138,9 +140,28 @@ interface CommittedStroke {
   anchor: (StrokeAnchorSnapshot & { element: Element }) | null;
 }
 
-function findAnchorElementForClientPoint(
-  cx: number,
-  cy: number
+const INTERACTIVE_ANCHOR_TAGS = new Set([
+  'BUTTON',
+  'A',
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+  'IMG',
+  'SVG',
+  'VIDEO',
+  'CANVAS',
+]);
+
+function isInteractiveOrTaggedElement(el: Element): boolean {
+  if (INTERACTIVE_ANCHOR_TAGS.has(el.tagName)) return true;
+  if (el.hasAttribute('data-testid')) return true;
+  const role = el.getAttribute('role');
+  if (role === 'button' || role === 'link' || role === 'textbox') return true;
+  return false;
+}
+
+function findBestAnchorElementForBounds(
+  bounds: FeedbackBounds
 ): { element: Element; rect: AnchorRectLike } | null {
   if (
     typeof document === 'undefined' ||
@@ -148,26 +169,55 @@ function findAnchorElementForClientPoint(
   ) {
     return null;
   }
-  const elements = document.elementsFromPoint(cx, cy);
-  for (const el of elements) {
-    if (el === document.documentElement || el === document.body) continue;
-    if (el.closest('[data-feedback-ignore="true"]')) continue;
-    const r = el.getBoundingClientRect();
-    if (
-      Number.isFinite(r.left) &&
-      Number.isFinite(r.top) &&
-      Number.isFinite(r.width) &&
-      Number.isFinite(r.height) &&
-      r.width >= 16 &&
-      r.height >= 16
-    ) {
-      return {
-        element: el,
-        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
-      };
+  const seen = new Set<Element>();
+  const candidates: AnchorCandidateLike<Element>[] = [];
+  const xs = [
+    bounds.x + bounds.width * 0.5,
+    bounds.x + bounds.width * 0.25,
+    bounds.x + bounds.width * 0.75,
+  ];
+  const ys = [
+    bounds.y + bounds.height * 0.5,
+    bounds.y + bounds.height * 0.25,
+    bounds.y + bounds.height * 0.75,
+  ];
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+
+  for (const x of xs) {
+    for (const y of ys) {
+      if (x < 0 || y < 0 || x > vw || y > vh) continue;
+      const elements = document.elementsFromPoint(x, y);
+      for (const el of elements) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (el === document.documentElement || el === document.body) continue;
+        if (el.closest('[data-feedback-ignore="true"]')) continue;
+        const r = el.getBoundingClientRect();
+        if (
+          Number.isFinite(r.left) &&
+          Number.isFinite(r.top) &&
+          Number.isFinite(r.width) &&
+          Number.isFinite(r.height) &&
+          r.width >= 8 &&
+          r.height >= 8
+        ) {
+          candidates.push({
+            element: el,
+            rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+            isInteractiveOrTagged: isInteractiveOrTaggedElement(el),
+          });
+        }
+      }
     }
   }
-  return null;
+
+  const best = selectBestAnchorCandidate(
+    candidates,
+    { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height },
+    { width: vw, height: vh }
+  );
+  return best ? { element: best.element, rect: best.rect } : null;
 }
 
 function createCommittedStroke(
@@ -179,9 +229,7 @@ function createCommittedStroke(
   if (!bounds) {
     return { pagePoints, anchor: null };
   }
-  const centerX = bounds.x + bounds.width / 2;
-  const centerY = bounds.y + bounds.height / 2;
-  const found = findAnchorElementForClientPoint(centerX, centerY);
+  const found = findBestAnchorElementForBounds(bounds);
   if (!found) {
     return { pagePoints, anchor: null };
   }
@@ -1397,16 +1445,31 @@ export function WebFeedbackOverlay({
     const vv = window.visualViewport;
     vv?.addEventListener('resize', scheduleSync);
     vv?.addEventListener('scroll', scheduleSync);
+
+    let anchorRo: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      anchorRo = new ResizeObserver(scheduleSync);
+      for (const s of strokes) {
+        if (s.anchor?.element && s.anchor.element.isConnected) {
+          anchorRo.observe(s.anchor.element);
+        }
+      }
+      if (document.body) {
+        anchorRo.observe(document.body);
+      }
+    }
+
     return () => {
       window.removeEventListener('scroll', scheduleSync, true);
       window.removeEventListener('resize', scheduleSync);
       vv?.removeEventListener('resize', scheduleSync);
       vv?.removeEventListener('scroll', scheduleSync);
+      anchorRo?.disconnect();
       if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [enabled, hasAnyStrokes]);
+  }, [enabled, hasAnyStrokes, strokes]);
 
   useLayoutEffect(() => {
     if (strokes.length > 0) {

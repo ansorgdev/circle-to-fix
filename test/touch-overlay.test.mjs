@@ -13,6 +13,7 @@ import {
   pageStrokesToClientStrokes,
   pageToClientPoint,
   resolveAnchoredStrokeClientPoints,
+  selectBestAnchorCandidate,
   shouldShowTouchTrigger,
 } from '../src/touchOverlay.ts';
 
@@ -412,6 +413,54 @@ describe('page-anchored stroke coordinate math', () => {
         { x: 360, y: 300 },
       ]
     );
+  });
+
+  it('selects the circled interactive element over huge ancestor grid/page wrappers', () => {
+    const viewport = { width: 1280, height: 800 };
+    // Stroke drawn around the primary button (slightly off-center)
+    const strokeBounds = { left: 64, top: 326, width: 158, height: 60 };
+    const candidates = [
+      {
+        element: 'page-root-100vh',
+        rect: { left: 0, top: 0, width: 1280, height: 800 },
+        isInteractiveOrTagged: false,
+      },
+      {
+        element: 'cards-grid',
+        rect: { left: 48, top: 200, width: 1184, height: 220 },
+        isInteractiveOrTagged: false,
+      },
+      {
+        element: 'sample-card',
+        rect: { left: 48, top: 200, width: 578, height: 220 },
+        isInteractiveOrTagged: true,
+      },
+      {
+        element: 'primary-button',
+        rect: { left: 75, top: 336, width: 134, height: 39 },
+        isInteractiveOrTagged: true,
+      },
+    ];
+
+    const chosen = selectBestAnchorCandidate(candidates, strokeBounds, viewport);
+    assert.equal(chosen?.element, 'primary-button');
+
+    // When circling the whole sample card, selects sample-card over the page root / grid
+    const cardStrokeBounds = { left: 40, top: 192, width: 594, height: 236 };
+    const chosenCard = selectBestAnchorCandidate(
+      candidates,
+      cardStrokeBounds,
+      viewport
+    );
+    assert.equal(chosenCard?.element, 'sample-card');
+
+    // Skips huge page wrapper when circling empty background space
+    const emptySpaceChosen = selectBestAnchorCandidate(
+      [candidates[0]],
+      { left: 900, top: 600, width: 120, height: 80 },
+      viewport
+    );
+    assert.equal(emptySpaceChosen, null);
   });
 });
 

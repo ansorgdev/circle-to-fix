@@ -273,6 +273,86 @@ function isValidAnchorRect(
   );
 }
 
+export interface AnchorCandidateLike<T = unknown> {
+  element: T;
+  rect: AnchorRectLike;
+  isInteractiveOrTagged?: boolean;
+}
+
+/**
+ * Selects the DOM element that best matches a drawn stroke's bounding box so
+ * circles stay glued to the actual circled element (e.g. a button or input)
+ * rather than a huge ancestor grid/page wrapper that distorts on zoom/reflow.
+ */
+export function selectBestAnchorCandidate<T>(
+  candidates: ReadonlyArray<AnchorCandidateLike<T>>,
+  strokeBounds: AnchorRectLike,
+  viewport: { width: number; height: number }
+): AnchorCandidateLike<T> | null {
+  if (!candidates.length || !isValidAnchorRect(strokeBounds)) {
+    return null;
+  }
+  const strokeArea = strokeBounds.width * strokeBounds.height;
+  const strokeRight = strokeBounds.left + strokeBounds.width;
+  const strokeBottom = strokeBounds.top + strokeBounds.height;
+  const vpArea =
+    Number.isFinite(viewport.width) &&
+    Number.isFinite(viewport.height) &&
+    viewport.width > 0 &&
+    viewport.height > 0
+      ? viewport.width * viewport.height
+      : 0;
+
+  let best: AnchorCandidateLike<T> | null = null;
+  let bestScore = 0;
+
+  for (const cand of candidates) {
+    const r = cand.rect;
+    if (!isValidAnchorRect(r)) continue;
+    const elArea = r.width * r.height;
+
+    // Skip huge page/viewport wrappers when the user circled a smaller region
+    if (
+      vpArea > 0 &&
+      elArea > vpArea * 0.65 &&
+      strokeArea < vpArea * 0.35
+    ) {
+      continue;
+    }
+
+    const interLeft = Math.max(strokeBounds.left, r.left);
+    const interTop = Math.max(strokeBounds.top, r.top);
+    const interRight = Math.min(strokeRight, r.left + r.width);
+    const interBottom = Math.min(strokeBottom, r.top + r.height);
+    const interW = Math.max(0, interRight - interLeft);
+    const interH = Math.max(0, interBottom - interTop);
+    const interArea = interW * interH;
+    if (interArea <= 0) continue;
+
+    const unionArea = strokeArea + elArea - interArea;
+    if (unionArea <= 0) continue;
+
+    const iou = interArea / unionArea;
+    const coverage = interArea / Math.min(strokeArea, elArea);
+    // Reject tiny overlaps with huge unrelated ancestors
+    if (iou < 0.05 && !(cand.isInteractiveOrTagged && coverage >= 0.6)) {
+      continue;
+    }
+
+    let score = iou;
+    if (cand.isInteractiveOrTagged && coverage >= 0.5) {
+      score += 0.25;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  return best;
+}
+
 /**
  * Resolves a committed stroke's current viewport-relative client points so
  * drawn circles stay locked to their target element across page scroll,
