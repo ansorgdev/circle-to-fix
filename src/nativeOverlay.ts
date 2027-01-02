@@ -1002,3 +1002,80 @@ export function computePillMorphOriginOffset(
   const delta = Math.round(idleRingCenterX - armedCenterX);
   return Math.max(-64, Math.min(64, delta));
 }
+
+export interface NativeDockMorphStartTransform {
+  translateX: number;
+  translateY: number;
+  scaleX: number;
+  scaleY: number;
+}
+
+export const NATIVE_DOCK_MORPH_DURATION_MS = 240;
+export const NATIVE_DOCK_ESTIMATED_HEIGHT = 112;
+
+/**
+ * Computes the initial transform (`translateX`, `translateY`, `scaleX`, `scaleY`)
+ * so the red-bordered note dock card morphs smoothly out of the armed 44pt ✕
+ * circle into its resting dock position using transform/opacity only.
+ */
+export function computeDockMorphStartTransform(input: {
+  armedPos: NativePoint | null | undefined;
+  layoutBox: NativeSize;
+  dockBottom: number;
+  dockAtTop: boolean;
+  estimatedDockHeight?: number;
+}): NativeDockMorphStartTransform {
+  const { armedPos, layoutBox, dockBottom, dockAtTop } = input;
+  const safeW =
+    Number.isFinite(layoutBox.width) && layoutBox.width > 0
+      ? layoutBox.width
+      : 390;
+  const safeH =
+    Number.isFinite(layoutBox.height) && layoutBox.height > 0
+      ? layoutBox.height
+      : 844;
+  const cardWidth = Math.max(PILL_ARMED_SIZE, safeW - 32);
+  const cardHeight =
+    typeof input.estimatedDockHeight === 'number' &&
+    Number.isFinite(input.estimatedDockHeight) &&
+    input.estimatedDockHeight > 0
+      ? input.estimatedDockHeight
+      : NATIVE_DOCK_ESTIMATED_HEIGHT;
+
+  if (
+    !armedPos ||
+    !Number.isFinite(armedPos.x) ||
+    !Number.isFinite(armedPos.y)
+  ) {
+    return {
+      translateX: 0,
+      translateY: dockAtTop ? -12 : 12,
+      scaleX: 0.92,
+      scaleY: 0.92,
+    };
+  }
+
+  const armedCenterX = armedPos.x + PILL_ARMED_SIZE / 2;
+  const armedCenterY = armedPos.y + PILL_ARMED_SIZE / 2;
+  const dockCenterX = safeW / 2;
+  const dockCenterY = dockAtTop
+    ? 48 + cardHeight / 2
+    : safeH - dockBottom - cardHeight / 2;
+
+  const translateX = Math.round(
+    Math.max(-safeW, Math.min(safeW, armedCenterX - dockCenterX))
+  );
+  const translateY = Math.round(
+    Math.max(-safeH, Math.min(safeH, armedCenterY - dockCenterY))
+  );
+  const scaleX = Math.max(
+    0.12,
+    Math.min(1, Math.round((PILL_ARMED_SIZE / cardWidth) * 1000) / 1000)
+  );
+  const scaleY = Math.max(
+    0.25,
+    Math.min(1, Math.round((PILL_ARMED_SIZE / cardHeight) * 1000) / 1000)
+  );
+
+  return { translateX, translateY, scaleX, scaleY };
+}

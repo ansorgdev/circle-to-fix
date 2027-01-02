@@ -36,6 +36,12 @@ import {
   shouldShowTouchTrigger,
 } from './touchOverlay';
 import {
+  FeedbackSubmitMode,
+  fetchFeedbackCapabilities,
+  formatShortThreadId,
+  mergeDictationTranscript,
+} from './feedbackClient';
+import {
   DEVICE_FRAME_CLEAR_MESSAGE_TYPE,
   DEVICE_FRAME_RADIUS_MESSAGE_TYPE,
   DEVICE_FRAME_SHORTCUT_MESSAGE_TYPE,
@@ -44,6 +50,59 @@ import {
   WebFeedbackOverlayProps,
   isDevEnvironment,
 } from './types';
+
+interface WebSpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface WebSpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: WebSpeechRecognitionAlternativeLike | undefined;
+}
+
+interface WebSpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: WebSpeechRecognitionResultLike | undefined;
+  };
+}
+
+interface WebSpeechRecognitionErrorEventLike {
+  error?: string;
+  message?: string;
+}
+
+interface WebSpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: WebSpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: WebSpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort?: () => void;
+}
+
+type WebSpeechRecognitionCtor = new () => WebSpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): WebSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: WebSpeechRecognitionCtor;
+    webkitSpeechRecognition?: WebSpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac|iphone|ipad|ipod/i.test(
+    navigator.platform || navigator.userAgent || ''
+  );
+}
 
 declare const process:
   | { env?: Record<string, string | undefined> }
@@ -760,6 +819,12 @@ export function WebFeedbackOverlay({
   const [activeStroke, setActiveStroke] = useState<Stroke | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [submitMode, setSubmitMode] = useState<FeedbackSubmitMode | null>(null);
+  const [canSend, setCanSend] = useState(false);
+  const [speechSupported] = useState<boolean>(() =>
+    Boolean(getSpeechRecognitionCtor())
+  );
+  const [isListening, setIsListening] = useState(false);
   const [toast, setToast] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -805,9 +870,14 @@ export function WebFeedbackOverlay({
   const strokesRef = useRef<Stroke[]>(strokes);
   const activeStrokeRef = useRef<Stroke | null>(activeStroke);
   const isArmedRef = useRef<boolean>(isArmed);
+  const noteRef = useRef<string>(note);
+  const recognitionRef = useRef<WebSpeechRecognitionLike | null>(null);
+  const dictationBaseNoteRef = useRef<string>('');
+  const dictationFinalRef = useRef<string>('');
   strokesRef.current = strokes;
   activeStrokeRef.current = activeStroke;
   isArmedRef.current = isArmed;
+  noteRef.current = note;
 
   const setArmed = useCallback(
     (next: boolean) => {
@@ -868,14 +938,142 @@ export function WebFeedbackOverlay({
     el.style.overflowY = neededHeight > maxHeight ? 'auto' : 'hidden';
   }, [readLayoutViewportHeight]);
 
+  const stopDictation = useCallback(() => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore stop errors when recognition already ended
+      }
+    }
+    setIsListening(false);
+  }, []);
+
+  const toggleDictation = useCallback(() => {
+    if (isListening || recognitionRef.current) {
+      stopDictation();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      showToast('err', 'Voice input is not supported in this browser.');
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang =
+        (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+      dictationBaseNoteRef.current = noteRef.current;
+      dictationFinalRef.current = '';
+
+      rec.onresult = (event) => {
+        let finalChunk = '';
+        let interimChunk = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const alt = res?.[0];
+          if (!res || !alt?.transcript) continue;
+          if (res.isFinal) {
+            finalChunk += alt.transcript;
+          } else {
+            interimChunk += alt.transcript;
+          }
+        }
+        if (finalChunk.trim()) {
+          dictationFinalRef.current = mergeDictationTranscript(
+            dictationFinalRef.current,
+            finalChunk
+          );
+        }
+        const merged = mergeDictationTranscript(
+          dictationBaseNoteRef.current,
+          dictationFinalRef.current,
+          interimChunk
+        );
+        setNote(merged);
+        requestAnimationFrame(() => resizeNoteInput(noteInputRef.current));
+      };
+
+      rec.onerror = (event) => {
+        const code = event?.error || 'unknown';
+        if (code !== 'aborted') {
+          const msg =
+            code === 'not-allowed' || code === 'service-not-allowed'
+              ? 'Microphone permission denied.'
+              : code === 'audio-capture'
+                ? 'No microphone detected.'
+                : code === 'no-speech'
+                  ? 'No speech detected.'
+                  : `Voice input error: ${code}`;
+          showToast('err', msg);
+        }
+        stopDictation();
+      };
+
+      rec.onend = () => {
+        if (recognitionRef.current === rec) {
+          recognitionRef.current = null;
+          setIsListening(false);
+        }
+      };
+
+      recognitionRef.current = rec;
+      setIsListening(true);
+      rec.start();
+    } catch (err) {
+      stopDictation();
+      showToast(
+        'err',
+        err instanceof Error
+          ? `Voice input failed: ${err.message}`
+          : 'Could not start voice input.'
+      );
+    }
+  }, [isListening, resizeNoteInput, showToast, stopDictation]);
+
   const clearAll = useCallback(() => {
+    stopDictation();
     setStrokes([]);
     setActiveStroke(null);
     setNote('');
     isDrawingRef.current = false;
     activePointerIdRef.current = null;
     setArmed(false);
-  }, [setArmed]);
+  }, [setArmed, stopDictation]);
+
+  useEffect(() => {
+    if (!enabled || onCapture) {
+      setCanSend(false);
+      return;
+    }
+    let cancelled = false;
+    const resolvedEndpoint =
+      endpoint ?? readEnvEndpoint() ?? DEFAULT_FEEDBACK_ENDPOINT;
+    const resolvedToken = token ?? readEnvToken();
+    void fetchFeedbackCapabilities(resolvedEndpoint, resolvedToken).then(
+      (caps) => {
+        if (!cancelled) {
+          setCanSend(caps.canSend);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, endpoint, onCapture, token]);
+
+  useEffect(() => {
+    return () => {
+      stopDictation();
+    };
+  }, [stopDictation]);
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') return;
@@ -1160,204 +1358,261 @@ export function WebFeedbackOverlay({
     }
   }, []);
 
-  const handleSave = useCallback(async () => {
-    if (strokes.length === 0 || saving) return;
-    setSaving(true);
-    const resolvedEndpoint =
-      endpoint ?? readEnvEndpoint() ?? DEFAULT_FEEDBACK_ENDPOINT;
-    try {
-      const isNoteFocused =
-        typeof document !== 'undefined' &&
-        noteInputRef.current !== null &&
-        document.activeElement === noteInputRef.current;
-      if (
-        (isNoteFocused && (isCoarsePointer || viewportMetrics.keyboardInset > 0)) ||
-        viewportMetrics.keyboardInset > 0
-      ) {
-        if (isNoteFocused) {
-          noteInputRef.current?.blur();
-        } else if (
-          typeof document !== 'undefined' &&
-          document.activeElement instanceof HTMLElement
-        ) {
-          document.activeElement.blur();
-        }
-        await waitForVisualViewportSettle(200);
-      }
-
-      const bounds = computeBounds(strokes);
-      const elementsUnderCircle = bounds
-        ? collectElementsInBounds(bounds, undefined, undefined, {
-            pierceIframes: compositeIframes,
-          })
-        : [];
-      const designContext = bounds
-        ? collectDesignContext(bounds, undefined, undefined, {
-            pierceIframes: compositeIframes,
-          })
-        : null;
-
-      let imageDataUrl: string | null = null;
-      let captureError: string | null = null;
+  const handleSubmit = useCallback(
+    async (mode: FeedbackSubmitMode) => {
+      if (strokes.length === 0 || saving) return;
+      stopDictation();
+      setSaving(true);
+      setSubmitMode(mode);
+      const resolvedEndpoint =
+        endpoint ?? readEnvEndpoint() ?? DEFAULT_FEEDBACK_ENDPOINT;
       try {
-        imageDataUrl = await captureAnnotatedPng(strokes, {
-          compositeIframes,
-        });
-      } catch (captureErr) {
-        captureError =
-          captureErr instanceof Error
-            ? captureErr.message
-            : 'Failed to capture screenshot';
-        console.warn('[circle-to-fix] Screenshot capture failed, saving metadata only:', captureError);
-      }
-
-      let appState: Record<string, unknown> | null = null;
-      if (getAppState) {
-        try {
-          appState = getAppState();
-        } catch (stateErr) {
-          appState = {
-            _error:
-              stateErr instanceof Error
-                ? stateErr.message
-                : 'Failed to read appState',
-          };
+        const isNoteFocused =
+          typeof document !== 'undefined' &&
+          noteInputRef.current !== null &&
+          document.activeElement === noteInputRef.current;
+        if (
+          (isNoteFocused &&
+            (isCoarsePointer || viewportMetrics.keyboardInset > 0)) ||
+          viewportMetrics.keyboardInset > 0
+        ) {
+          if (isNoteFocused) {
+            noteInputRef.current?.blur();
+          } else if (
+            typeof document !== 'undefined' &&
+            document.activeElement instanceof HTMLElement
+          ) {
+            document.activeElement.blur();
+          }
+          await waitForVisualViewportSettle(200);
         }
-      }
 
-      const payload: FeedbackCapturePayload = {
-        imageDataUrl,
-        captureError,
-        note: note.trim(),
-        bounds,
-        strokeCount: strokes.length,
-        elementsUnderCircle,
-        designContext,
-        viewport: {
-          width: window.innerWidth,
-          height: window.innerHeight,
-          devicePixelRatio: window.devicePixelRatio || 1,
-        },
-        url: window.location.href,
-        appState,
-      };
+        const bounds = computeBounds(strokes);
+        const elementsUnderCircle = bounds
+          ? collectElementsInBounds(bounds, undefined, undefined, {
+              pierceIframes: compositeIframes,
+            })
+          : [];
+        const designContext = bounds
+          ? collectDesignContext(bounds, undefined, undefined, {
+              pierceIframes: compositeIframes,
+            })
+          : null;
 
-      if (onCapture) {
-        await onCapture(payload);
+        let imageDataUrl: string | null = null;
+        let captureError: string | null = null;
+        try {
+          imageDataUrl = await captureAnnotatedPng(strokes, {
+            compositeIframes,
+          });
+        } catch (captureErr) {
+          captureError =
+            captureErr instanceof Error
+              ? captureErr.message
+              : 'Failed to capture screenshot';
+          console.warn(
+            '[circle-to-fix] Screenshot capture failed, saving metadata only:',
+            captureError
+          );
+        }
+
+        let appState: Record<string, unknown> | null = null;
+        if (getAppState) {
+          try {
+            appState = getAppState();
+          } catch (stateErr) {
+            appState = {
+              _error:
+                stateErr instanceof Error
+                  ? stateErr.message
+                  : 'Failed to read appState',
+            };
+          }
+        }
+
+        const payload: FeedbackCapturePayload = {
+          imageDataUrl,
+          captureError,
+          note: note.trim(),
+          bounds,
+          strokeCount: strokes.length,
+          elementsUnderCircle,
+          designContext,
+          viewport: {
+            width: window.innerWidth,
+            height: window.innerHeight,
+            devicePixelRatio: window.devicePixelRatio || 1,
+          },
+          url: window.location.href,
+          appState,
+          mode,
+        };
+
+        if (onCapture) {
+          await onCapture(payload);
+          clearAll();
+          showToast(
+            'ok',
+            captureError
+              ? 'Captured (metadata only — screenshot failed)'
+              : 'Captured feedback!'
+          );
+          return;
+        }
+
+        const resolvedToken = token ?? readEnvToken();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (resolvedToken) {
+          headers['X-Feedback-Token'] = resolvedToken;
+        }
+
+        const resp = await fetch(resolvedEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+
+        const result = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          id?: string;
+          imageFile?: string | null;
+          metaFile?: string | null;
+          agentPrompt?: string;
+          threadId?: string | null;
+          sentToT3?: boolean;
+          forwardedToT3?: boolean;
+          t3Error?: string;
+        } | null;
+
+        if (!resp.ok || !result?.ok) {
+          const serverMsg =
+            typeof result?.error === 'string' && result.error.trim()
+              ? result.error.trim()
+              : `Server responded ${resp.status}`;
+          throw new Error(serverMsg);
+        }
+
+        const idLabel = `#${result.id ?? '?'}`;
+        const promptText =
+          typeof result.agentPrompt === 'string' && result.agentPrompt.trim()
+            ? result.agentPrompt
+            : buildFallbackAgentPrompt(result, payload);
+
+        let copiedPrompt = false;
+        if (
+          copyPromptOnSave &&
+          mode !== 'send' &&
+          !result.forwardedToT3
+        ) {
+          copiedPrompt = await copyTextToClipboard(promptText);
+        }
+
         clearAll();
-        showToast(
-          'ok',
-          captureError
-            ? 'Captured (metadata only — screenshot failed)'
-            : 'Captured feedback!'
-        );
-        return;
-      }
-
-      const resolvedToken = token ?? readEnvToken();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (resolvedToken) {
-        headers['X-Feedback-Token'] = resolvedToken;
-      }
-
-      const resp = await fetch(resolvedEndpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-
-      const result = (await resp.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-        id?: string;
-        imageFile?: string | null;
-        metaFile?: string | null;
-        agentPrompt?: string;
-        forwardedToT3?: boolean;
-        t3Error?: string;
-      } | null;
-
-      if (!resp.ok || !result?.ok) {
-        const serverMsg =
-          typeof result?.error === 'string' && result.error.trim()
-            ? result.error.trim()
-            : `Server responded ${resp.status}`;
-        throw new Error(serverMsg);
-      }
-
-      const idLabel = `#${result.id ?? '?'}`;
-      const promptText =
-        typeof result.agentPrompt === 'string' && result.agentPrompt.trim()
-          ? result.agentPrompt
-          : buildFallbackAgentPrompt(result, payload);
-
-      let copiedPrompt = false;
-      if (copyPromptOnSave && !result.forwardedToT3) {
-        copiedPrompt = await copyTextToClipboard(promptText);
-      }
-
-      clearAll();
-      if (result.forwardedToT3) {
-        showToast(
-          'ok',
-          captureError
-            ? `Sent ${idLabel} to T3 Code (metadata only)`
-            : `Sent ${idLabel} to T3 Code`
-        );
-      } else if (result.t3Error) {
-        showToast(
-          'err',
-          `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`,
-          copiedPrompt ? undefined : promptText
-        );
-      } else if (copiedPrompt) {
-        showToast(
-          'ok',
-          captureError
-            ? `Saved ${idLabel} · copied prompt (metadata only)`
-            : `Saved ${idLabel} · copied prompt`
-        );
-      } else {
-        showToast(
-          'ok',
-          captureError
-            ? `Saved ${idLabel} to .feedback/ (metadata only)`
-            : `Saved ${idLabel} to .feedback/`,
-          copyPromptOnSave ? promptText : undefined
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to save';
-      const lower = msg.toLowerCase();
-      const isNetworkError =
-        lower.includes('fetch') || lower.includes('load failed') || lower.includes('network');
-      if (isNetworkError) {
-        const pageHost = window.location.hostname;
-        const isLocalPage =
-          pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost === '::1';
-        const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
-          resolvedEndpoint
-        );
-        if (!isLocalPage && isLocalEndpoint) {
+        if (mode === 'send') {
+          if (result.sentToT3) {
+            const shortThread = formatShortThreadId(result.threadId);
+            const suffix = shortThread ? ` ${shortThread}` : '';
+            showToast(
+              'ok',
+              captureError
+                ? `Sent to new thread${suffix} (metadata only)`
+                : `Sent to new thread${suffix}`
+            );
+          } else {
+            showToast(
+              'err',
+              `Saved ${idLabel}, but Send failed: ${result.t3Error || 'T3 unavailable'}`,
+              promptText
+            );
+          }
+        } else if (result.forwardedToT3) {
+          showToast(
+            'ok',
+            captureError
+              ? `Sent ${idLabel} to T3 Code (metadata only)`
+              : `Sent ${idLabel} to T3 Code`
+          );
+        } else if (result.t3Error) {
           showToast(
             'err',
-            `Cannot reach ${resolvedEndpoint} from ${pageHost} — pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+            `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`,
+            copiedPrompt ? undefined : promptText
+          );
+        } else if (copiedPrompt) {
+          showToast(
+            'ok',
+            captureError
+              ? `Saved ${idLabel} · copied prompt (metadata only)`
+              : `Saved ${idLabel} · copied prompt`
           );
         } else {
           showToast(
-            'err',
-            `Cannot reach feedback server at ${resolvedEndpoint} (not running or blocked by CORS) — run: npx circle-to-fix`
+            'ok',
+            captureError
+              ? `Saved ${idLabel} to .feedback/ (metadata only)`
+              : `Saved ${idLabel} to .feedback/`,
+            copyPromptOnSave ? promptText : undefined
           );
         }
-      } else {
-        showToast('err', `Save failed: ${msg}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to save';
+        const lower = msg.toLowerCase();
+        const isNetworkError =
+          lower.includes('fetch') ||
+          lower.includes('load failed') ||
+          lower.includes('network');
+        if (isNetworkError) {
+          const pageHost = window.location.hostname;
+          const isLocalPage =
+            pageHost === 'localhost' ||
+            pageHost === '127.0.0.1' ||
+            pageHost === '::1';
+          const isLocalEndpoint =
+            /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
+              resolvedEndpoint
+            );
+          if (!isLocalPage && isLocalEndpoint) {
+            showToast(
+              'err',
+              `Cannot reach ${resolvedEndpoint} from ${pageHost} — pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+            );
+          } else {
+            showToast(
+              'err',
+              `Cannot reach feedback server at ${resolvedEndpoint} (not running or blocked by CORS) — run: npx circle-to-fix`
+            );
+          }
+        } else {
+          showToast(
+            'err',
+            `${mode === 'send' ? 'Send' : 'Save'} failed: ${msg}`
+          );
+        }
+      } finally {
+        setSaving(false);
+        setSubmitMode(null);
       }
-    } finally {
-      setSaving(false);
-    }
-  }, [clearAll, compositeIframes, copyPromptOnSave, endpoint, getAppState, isCoarsePointer, note, onCapture, saving, showToast, strokes, token, viewportMetrics.keyboardInset]);
+    },
+    [
+      clearAll,
+      compositeIframes,
+      copyPromptOnSave,
+      endpoint,
+      getAppState,
+      isCoarsePointer,
+      note,
+      onCapture,
+      saving,
+      showToast,
+      stopDictation,
+      strokes,
+      token,
+      viewportMetrics.keyboardInset,
+    ]
+  );
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),
@@ -1738,12 +1993,12 @@ export function WebFeedbackOverlay({
       {hasStrokes && (() => {
         const isLargeViewport = viewportWidth >= 2200;
         const dockPadding = isCompact ? 12 : 14;
-        const dockRadiusPx = isCompact ? Math.max(22, frameRadius - 16) : 18;
+        const dockRadiusPx = isCompact ? Math.max(20, frameRadius - 16) : 18;
         const dockRadius = `${dockRadiusPx}px`;
         const innerRadius = isCompact
           ? `${Math.max(8, dockRadiusPx - dockPadding)}px`
           : '10px';
-        const actionMinHeight = isCoarsePointer ? 44 : 36;
+        const actionMinHeight = isCoarsePointer ? 40 : 34;
         const dockBottomPx =
           bottomOffset > 0
             ? bottomOffset + (isCompact ? 12 : 14)
@@ -1758,6 +2013,9 @@ export function WebFeedbackOverlay({
           : dockAtTop
             ? 'center top'
             : 'center bottom';
+        const showSendButton = canSend && !onCapture;
+        const showShortcutHints = !isCompact && !isCoarsePointer;
+        const sendShortcutLabel = isMacPlatform() ? '⌘↵' : 'Ctrl+↵';
         return (
         <div
           data-c2f-note-dock="true"
@@ -1785,13 +2043,13 @@ export function WebFeedbackOverlay({
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'stretch',
-            gap: isCompact ? 10 : 12,
+            gap: isCompact ? 8 : 10,
             backgroundColor: 'rgba(14, 14, 18, 0.96)',
-            border: '1px solid rgba(255, 255, 255, 0.2)',
+            border: '1.5px solid #FF2D55',
             borderRadius: dockRadius,
-            padding: dockPadding,
+            padding: `${dockPadding}px ${dockPadding}px ${Math.max(10, dockPadding - 2)}px`,
             boxShadow:
-              '0 20px 56px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 45, 85, 0.22)',
+              '0 20px 56px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 45, 85, 0.25)',
             backdropFilter: 'blur(18px)',
             pointerEvents: 'auto',
             fontFamily: 'system-ui, -apple-system, sans-serif',
@@ -1837,9 +2095,12 @@ export function WebFeedbackOverlay({
               resizeNoteInput(e.target);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && showSendButton) {
                 e.preventDefault();
-                void handleSave();
+                void handleSubmit('send');
+              } else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                void handleSubmit('save');
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 clearAll();
@@ -1850,11 +2111,11 @@ export function WebFeedbackOverlay({
             style={{
               width: '100%',
               minWidth: 0,
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
+              backgroundColor: 'transparent',
               color: '#FFFFFF',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              borderRadius: innerRadius,
-              padding: isCompact ? '10px 12px' : '11px 14px',
+              border: 'none',
+              borderRadius: 0,
+              padding: '2px 2px 4px',
               fontSize: isCompact || isCoarsePointer ? 16 : 15,
               lineHeight: 1.45,
               fontFamily: 'inherit',
@@ -1869,24 +2130,96 @@ export function WebFeedbackOverlay({
             style={{
               display: 'flex',
               alignItems: 'center',
-              justifyContent: isCompact ? 'flex-end' : 'space-between',
+              justifyContent: 'space-between',
               width: '100%',
-              gap: 12,
+              gap: 8,
             }}
           >
-            {!isCompact && !isCoarsePointer && (
-              <span
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                flexShrink: 0,
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  if (strokes.length <= 1) {
+                    clearAll();
+                  } else {
+                    setStrokes((prev) => prev.slice(0, -1));
+                  }
+                }}
+                disabled={saving}
                 style={{
-                  fontSize: 12.5,
-                  color: 'rgba(255, 255, 255, 0.45)',
-                  paddingLeft: 2,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  minHeight: actionMinHeight,
+                  backgroundColor: 'transparent',
+                  color: 'rgba(244, 244, 245, 0.78)',
+                  border: 'none',
+                  borderRadius: innerRadius,
+                  padding: '6px 10px',
+                  fontSize: isCompact ? 13 : 13.5,
+                  lineHeight: 1.2,
+                  fontWeight: 600,
+                  cursor: 'pointer',
                   whiteSpace: 'nowrap',
-                  userSelect: 'none',
+                  boxSizing: 'border-box',
                 }}
               >
-                Enter to save · Shift+Enter for new line
-              </span>
-            )}
+                Undo
+              </button>
+              {speechSupported && (
+                <button
+                  type="button"
+                  data-c2f-mic-button="true"
+                  onClick={toggleDictation}
+                  disabled={saving}
+                  aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
+                  aria-pressed={isListening}
+                  title={isListening ? 'Stop dictation' : 'Voice input'}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: actionMinHeight,
+                    height: actionMinHeight,
+                    backgroundColor: isListening
+                      ? 'rgba(255, 45, 85, 0.24)'
+                      : 'rgba(255, 255, 255, 0.08)',
+                    color: isListening ? '#FF2D55' : '#F4F4F5',
+                    border: isListening
+                      ? '1px solid rgba(255, 45, 85, 0.7)'
+                      : '1px solid transparent',
+                    borderRadius: 999,
+                    padding: 0,
+                    cursor: 'pointer',
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <rect x="9" y="2" width="6" height="12" rx="3" />
+                    <path d="M5 10a7 7 0 0 0 14 0" />
+                    <line x1="12" y1="17" x2="12" y2="21" />
+                    <line x1="9" y1="21" x2="15" y2="21" />
+                  </svg>
+                </button>
+              )}
+            </div>
             <div
               style={{
                 display: 'flex',
@@ -1896,85 +2229,96 @@ export function WebFeedbackOverlay({
                 flexShrink: 0,
               }}
             >
-            <button
-              type="button"
-              onClick={() => {
-                if (strokes.length <= 1) {
-                  clearAll();
-                } else {
-                  setStrokes((prev) => prev.slice(0, -1));
-                }
-              }}
-              disabled={saving}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                minHeight: actionMinHeight,
-                backgroundColor: 'rgba(255, 255, 255, 0.1)',
-                color: '#F4F4F5',
-                border: 'none',
-                borderRadius: innerRadius,
-                padding: isCompact ? '8px 14px' : '8px 16px',
-                fontSize: isCompact ? 13 : 14,
-                lineHeight: 1.2,
-                fontWeight: 600,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                boxSizing: 'border-box',
-              }}
-            >
-              Undo
-            </button>
-            <button
-              type="button"
-              onClick={clearAll}
-              disabled={saving}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                minHeight: actionMinHeight,
-                backgroundColor: 'rgba(255, 255, 255, 0.1)',
-                color: '#F4F4F5',
-                border: 'none',
-                borderRadius: innerRadius,
-                padding: isCompact ? '8px 14px' : '8px 16px',
-                fontSize: isCompact ? 13 : 14,
-                lineHeight: 1.2,
-                fontWeight: 600,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-                boxSizing: 'border-box',
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleSave()}
-              disabled={saving}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                minHeight: actionMinHeight,
-                backgroundColor: '#FF2D55',
-                color: '#FFFFFF',
-                border: 'none',
-                borderRadius: innerRadius,
-                padding: isCompact ? '8px 16px' : '8px 18px',
-                fontSize: isCompact ? 13 : 14,
-                lineHeight: 1.2,
-                fontWeight: 700,
-                cursor: saving ? 'wait' : 'pointer',
-                opacity: saving ? 0.7 : 1,
-                whiteSpace: 'nowrap',
-                boxSizing: 'border-box',
-              }}
-            >
-              {saving ? 'Saving…' : 'Save'}
-            </button>
+              <button
+                type="button"
+                onClick={clearAll}
+                disabled={saving}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  minHeight: actionMinHeight,
+                  backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                  color: '#F4F4F5',
+                  border: 'none',
+                  borderRadius: innerRadius,
+                  padding: isCompact ? '6px 12px' : '6px 14px',
+                  fontSize: isCompact ? 13 : 13.5,
+                  lineHeight: 1.2,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  boxSizing: 'border-box',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmit('save')}
+                disabled={saving}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  minHeight: actionMinHeight,
+                  backgroundColor: showSendButton
+                    ? 'rgba(255, 255, 255, 0.14)'
+                    : '#FF2D55',
+                  color: '#FFFFFF',
+                  border: 'none',
+                  borderRadius: innerRadius,
+                  padding: isCompact ? '6px 14px' : '6px 16px',
+                  fontSize: isCompact ? 13 : 13.5,
+                  lineHeight: 1.2,
+                  fontWeight: showSendButton ? 600 : 700,
+                  cursor: saving ? 'wait' : 'pointer',
+                  opacity: saving ? 0.7 : 1,
+                  whiteSpace: 'nowrap',
+                  boxSizing: 'border-box',
+                }}
+              >
+                <span>{saving && submitMode === 'save' ? 'Saving…' : 'Save'}</span>
+                {showShortcutHints && !(saving && submitMode === 'save') && (
+                  <span style={{ opacity: 0.72, fontSize: 12, fontWeight: 500 }}>
+                    ↵
+                  </span>
+                )}
+              </button>
+              {showSendButton && (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmit('send')}
+                  disabled={saving}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    minHeight: actionMinHeight,
+                    backgroundColor: '#FF2D55',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: innerRadius,
+                    padding: isCompact ? '6px 14px' : '6px 16px',
+                    fontSize: isCompact ? 13 : 13.5,
+                    lineHeight: 1.2,
+                    fontWeight: 700,
+                    cursor: saving ? 'wait' : 'pointer',
+                    opacity: saving ? 0.7 : 1,
+                    whiteSpace: 'nowrap',
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  <span>{saving && submitMode === 'send' ? 'Sending…' : 'Send'}</span>
+                  {showShortcutHints && !(saving && submitMode === 'send') && (
+                    <span style={{ opacity: 0.8, fontSize: 12, fontWeight: 500 }}>
+                      {sendShortcutLabel}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           </div>
         </div>

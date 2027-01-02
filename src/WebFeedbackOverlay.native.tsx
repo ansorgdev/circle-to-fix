@@ -8,7 +8,9 @@ import React, {
 } from 'react';
 import {
   DEFAULT_NATIVE_FEEDBACK_ENDPOINT,
+  NATIVE_DOCK_MORPH_DURATION_MS,
   NATIVE_DOCK_REVEAL_FALLBACK_MS,
+  NativeDockMorphStartTransform,
   NativePoint,
   NativeScreenMetrics,
   NativeSize,
@@ -30,6 +32,7 @@ import {
   buildNativePillGesture,
   clampPillPosition,
   computeDefaultPillPosition,
+  computeDockMorphStartTransform,
   computeNativeDockBottomOffset,
   computePillMorphOriginOffset,
   estimateInitialKeyboardHeight,
@@ -46,6 +49,11 @@ import {
   shouldUpdateDockLift,
   strokeToSvgPath,
 } from './nativeOverlay';
+import {
+  FeedbackSubmitMode,
+  fetchFeedbackCapabilities,
+  formatShortThreadId,
+} from './feedbackClient';
 import {
   TOUCH_MIN_STROKE_DISTANCE_PX,
   shouldShowTouchTrigger,
@@ -532,7 +540,10 @@ function NativeFeedbackOverlayInner({
   const [activeStroke, setActiveStroke] = useState<NativeStroke | null>(null);
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
+  const [submitMode, setSubmitMode] = useState<FeedbackSubmitMode | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [dockRevealed, setDockRevealed] = useState(false);
+  const [canSend, setCanSend] = useState(false);
   const [pillPosition, setPillPosition] = useState<NativePoint | null>(null);
   const [overlaySize, setOverlaySize] = useState<NativeSize>({
     width: 0,
@@ -551,7 +562,11 @@ function NativeFeedbackOverlayInner({
   const hasStrokes = strokes.length > 0;
   const canDraw = (isArmed || hasStrokes) && !saving && !capturing;
   const armedPillActive = isArmed && !hasStrokes;
-  const dockVisible = hasStrokes && !capturing;
+  // Mount the dock only once the first stroke capture completes so the dock
+  // never appears during the initial capture frame; on subsequent recaptures
+  // (2nd stroke / Undo), keep the dock mounted but hidden via opacity:0 so
+  // TextInput doesn't unmount and bounce the keyboard.
+  const dockMounted = hasStrokes && dockRevealed;
   const dockAtTop = dockPosition === 'top';
 
   const currentPillSize: NativeSize = armedPillActive
@@ -610,12 +625,21 @@ function NativeFeedbackOverlayInner({
   const reduceMotionRef = useRef<boolean>(false);
   const pillProgressAnimRef = useRef<RNAnimatedValue | null>(null);
   const pillMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
-  const dockVisibleRef = useRef<boolean>(dockVisible);
+  const dockMountedRef = useRef<boolean>(dockMounted);
+  const dockRevealedRef = useRef<boolean>(dockRevealed);
   const dockAtTopRef = useRef<boolean>(dockAtTop);
   const savingRef = useRef<boolean>(saving);
   const dockBottomAnimRef = useRef<RNAnimatedValue | null>(null);
-  const dockOpacityAnimRef = useRef<RNAnimatedValue | null>(null);
+  const dockMorphAnimRef = useRef<RNAnimatedValue | null>(null);
+  const dockMorphStartRef = useRef<NativeDockMorphStartTransform>({
+    translateX: 0,
+    translateY: 12,
+    scaleX: 0.92,
+    scaleY: 0.92,
+  });
+  const lastArmedPosRef = useRef<NativePoint | null>(null);
   const dockAnimRef = useRef<RNCompositeAnimation | null>(null);
+  const dockMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
   const dockRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noteInputFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noteInputRef = useRef<{ focus?: () => void } | null>(null);
@@ -624,6 +648,17 @@ function NativeFeedbackOverlayInner({
   const dockTargetBottomRef = useRef<number>(
     computeNativeDockBottomOffset(bottomOffset, 0, rn?.Platform.OS ?? 'unknown')
   );
+  const captureGenRef = useRef<number>(0);
+  const cachedCaptureRef = useRef<{
+    generation: number;
+    imageDataUrl: string | null;
+    captureError: string | null;
+  } | null>(null);
+  const pendingCaptureRef = useRef<Promise<{
+    generation: number;
+    imageDataUrl: string | null;
+    captureError: string | null;
+  }> | null>(null);
 
   if (rn?.Animated && !pillProgressAnimRef.current) {
     pillProgressAnimRef.current = new rn.Animated.Value(
@@ -637,7 +672,7 @@ function NativeFeedbackOverlayInner({
       rn.Platform.OS
     );
     dockBottomAnimRef.current = new rn.Animated.Value(initialBase);
-    dockOpacityAnimRef.current = new rn.Animated.Value(0);
+    dockMorphAnimRef.current = new rn.Animated.Value(0);
     dockTargetBottomRef.current = initialBase;
   }
   if (rn?.Animated && !toastOpacityAnimRef.current) {
@@ -648,7 +683,8 @@ function NativeFeedbackOverlayInner({
   activeStrokeRef.current = activeStroke;
   isArmedRef.current = isArmed;
   armedPillActiveRef.current = armedPillActive;
-  dockVisibleRef.current = dockVisible;
+  dockMountedRef.current = dockMounted;
+  dockRevealedRef.current = dockRevealed;
   dockAtTopRef.current = dockAtTop;
   savingRef.current = saving;
   keyboardHeightRef.current = keyboardHeight;
@@ -765,9 +801,31 @@ function NativeFeedbackOverlayInner({
   }, [armedPillActive, rn]);
 
   useEffect(() => {
+    if (onCapture) {
+      setCanSend(false);
+      return;
+    }
+    let cancelled = false;
+    const resolvedEndpoint =
+      endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
+    const resolvedToken = token ?? readNativeEnvToken();
+    void fetchFeedbackCapabilities(resolvedEndpoint, resolvedToken).then(
+      (caps) => {
+        if (!cancelled) {
+          setCanSend(caps.canSend);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [endpoint, onCapture, token]);
+
+  useEffect(() => {
     return () => {
       pillMorphRunningRef.current?.stop();
       dockAnimRef.current?.stop();
+      dockMorphRunningRef.current?.stop();
       if (dockRevealTimerRef.current) {
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
@@ -782,7 +840,12 @@ function NativeFeedbackOverlayInner({
   const animateDockBottom = useCallback(
     (targetBottom: number, eventDurationMs?: number) => {
       const bottomAnim = dockBottomAnimRef.current;
-      if (!dockVisibleRef.current || !rn?.Animated || !bottomAnim || dockAtTopRef.current) {
+      if (
+        !dockMountedRef.current ||
+        !rn?.Animated ||
+        !bottomAnim ||
+        dockAtTopRef.current
+      ) {
         return;
       }
       if (!shouldUpdateDockLift(dockTargetBottomRef.current, targetBottom)) {
@@ -819,10 +882,10 @@ function NativeFeedbackOverlayInner({
 
   useLayoutEffect(() => {
     const bottomAnim = dockBottomAnimRef.current;
-    const opacityAnim = dockOpacityAnimRef.current;
-    if (!rn?.Animated || !bottomAnim || !opacityAnim) return;
+    const morphAnim = dockMorphAnimRef.current;
+    if (!rn?.Animated || !bottomAnim || !morphAnim) return;
 
-    if (!dockVisible) {
+    if (!dockMounted) {
       if (dockRevealTimerRef.current) {
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
@@ -833,6 +896,8 @@ function NativeFeedbackOverlayInner({
       }
       dockAnimRef.current?.stop();
       dockAnimRef.current = null;
+      dockMorphRunningRef.current?.stop();
+      dockMorphRunningRef.current = null;
       const baseBottom = computeNativeDockBottomOffset(
         bottomOffsetRef.current,
         0,
@@ -840,7 +905,7 @@ function NativeFeedbackOverlayInner({
       );
       dockTargetBottomRef.current = baseBottom;
       bottomAnim.setValue(baseBottom);
-      opacityAnim.setValue(0);
+      morphAnim.setValue(0);
       return;
     }
 
@@ -849,28 +914,9 @@ function NativeFeedbackOverlayInner({
         ? rn.Easing.bezier(0.22, 1, 0.36, 1)
         : undefined;
 
-    if (dockAtTop) {
-      opacityAnim.setValue(reduceMotionRef.current ? 1 : 0);
-      if (!reduceMotionRef.current) {
-        rn.Animated.timing(opacityAnim, {
-          toValue: 1,
-          duration: 180,
-          ...(easing ? { easing } : {}),
-          useNativeDriver: false,
-        }).start();
-      }
-      noteInputFocusTimerRef.current = setTimeout(() => {
-        noteInputFocusTimerRef.current = null;
-        noteInputRef.current?.focus?.();
-      }, 16);
-      return;
-    }
-
-    // Pre-position the dock's layout `bottom` above the expected keyboard
-    // height BEFORE focusing TextInput so Android's adjustPan never shifts
-    // the app content or double-lifts the dock to the top of the screen.
-    const initialKeyboard =
-      keyboardHeightRef.current > 0
+    const initialKeyboard = dockAtTop
+      ? 0
+      : keyboardHeightRef.current > 0
         ? keyboardHeightRef.current
         : estimateInitialKeyboardHeight(
             screenRef.current.height,
@@ -881,36 +927,64 @@ function NativeFeedbackOverlayInner({
       initialKeyboard,
       rn.Platform.OS
     );
-    dockTargetBottomRef.current = initialBottom;
-    bottomAnim.setValue(initialBottom);
 
+    if (!dockAtTop) {
+      // Pre-position the dock's layout `bottom` above the expected keyboard
+      // height BEFORE focusing TextInput so Android's adjustPan never shifts
+      // the app content or double-lifts the dock to the top of the screen.
+      dockTargetBottomRef.current = initialBottom;
+      bottomAnim.setValue(initialBottom);
+    }
+
+    const box = resolveSafeOverlaySize(
+      overlaySizeRef.current,
+      screenRef.current
+    );
+    dockMorphStartRef.current = computeDockMorphStartTransform({
+      armedPos: lastArmedPosRef.current,
+      layoutBox: box,
+      dockBottom: initialBottom,
+      dockAtTop,
+    });
+
+    dockMorphRunningRef.current?.stop();
+    dockMorphRunningRef.current = null;
     if (reduceMotionRef.current) {
-      opacityAnim.setValue(1);
+      morphAnim.setValue(1);
     } else {
-      opacityAnim.setValue(0);
-      rn.Animated.timing(opacityAnim, {
+      morphAnim.setValue(0);
+      const morphComposite = rn.Animated.timing(morphAnim, {
         toValue: 1,
-        duration: 180,
+        duration: NATIVE_DOCK_MORPH_DURATION_MS,
         ...(easing ? { easing } : {}),
-        useNativeDriver: false,
-      }).start();
+        useNativeDriver: true,
+      });
+      dockMorphRunningRef.current = morphComposite;
+      morphComposite.start((result) => {
+        if (result?.finished) {
+          dockMorphRunningRef.current = null;
+        }
+      });
     }
 
     // Focus after layout commits at the pre-lifted position so Android sees
     // the EditText already clear of the keyboard.
-    noteInputFocusTimerRef.current = setTimeout(() => {
-      noteInputFocusTimerRef.current = null;
-      if (!savingRef.current && dockVisibleRef.current) {
-        noteInputRef.current?.focus?.();
-      }
-    }, 32);
+    noteInputFocusTimerRef.current = setTimeout(
+      () => {
+        noteInputFocusTimerRef.current = null;
+        if (!savingRef.current && dockMountedRef.current) {
+          noteInputRef.current?.focus?.();
+        }
+      },
+      dockAtTop ? 16 : 32
+    );
 
     // If no soft keyboard opens (e.g. hardware keyboard), settle cleanly back
     // to the resting bottom position.
-    if (keyboardHeightRef.current === 0) {
+    if (!dockAtTop && keyboardHeightRef.current === 0) {
       dockRevealTimerRef.current = setTimeout(() => {
         dockRevealTimerRef.current = null;
-        if (dockVisibleRef.current && keyboardHeightRef.current === 0) {
+        if (dockMountedRef.current && keyboardHeightRef.current === 0) {
           const baseBottom = computeNativeDockBottomOffset(
             bottomOffsetRef.current,
             0,
@@ -920,13 +994,13 @@ function NativeFeedbackOverlayInner({
         }
       }, NATIVE_DOCK_REVEAL_FALLBACK_MS);
     }
-  }, [animateDockBottom, dockAtTop, dockVisible, rn]);
+  }, [animateDockBottom, dockAtTop, dockMounted, rn]);
 
   const prevBottomOffsetRef = useRef<number>(bottomOffset);
   useEffect(() => {
     if (prevBottomOffsetRef.current === bottomOffset) return;
     prevBottomOffsetRef.current = bottomOffset;
-    if (!dockVisible || dockAtTop || !rn) return;
+    if (!dockMounted || dockAtTop || !rn) return;
     const targetBottom = computeNativeDockBottomOffset(
       bottomOffset,
       keyboardHeightRef.current > 0
@@ -940,7 +1014,7 @@ function NativeFeedbackOverlayInner({
       rn.Platform.OS
     );
     animateDockBottom(targetBottom);
-  }, [animateDockBottom, bottomOffset, dockAtTop, dockVisible, rn]);
+  }, [animateDockBottom, bottomOffset, dockAtTop, dockMounted, rn]);
 
   const dismissToast = useCallback(() => {
     if (toastTimerRef.current) {
@@ -1084,12 +1158,99 @@ function NativeFeedbackOverlayInner({
   }, [animateDockBottom, rn]);
 
   const clearAll = useCallback(() => {
+    captureGenRef.current += 1;
+    cachedCaptureRef.current = null;
+    pendingCaptureRef.current = null;
+    dockRevealedRef.current = false;
+    setDockRevealed(false);
+    setCapturing(false);
+    strokesRef.current = [];
+    activeStrokeRef.current = null;
     setStrokes([]);
     setActiveStroke(null);
     setNote('');
     setArmed(false);
     rn?.Keyboard.dismiss();
   }, [rn, setArmed]);
+
+  const triggerStrokeCapture = useCallback(
+    (reason: 'stroke' | 'undo') => {
+      if (!rn) return null;
+      const gen = captureGenRef.current + 1;
+      captureGenRef.current = gen;
+      setCapturing(true);
+
+      console.log(
+        '[circle-to-fix] capture start ' +
+          JSON.stringify({
+            reason,
+            gen,
+            strokes: strokesRef.current.length,
+            dockWasMounted: dockRevealedRef.current,
+          })
+      );
+
+      const promise = (async () => {
+        let imageDataUrl: string | null = null;
+        let captureError: string | null = null;
+        try {
+          const viewShot = await loadViewShot();
+          if (!viewShot) {
+            captureError =
+              'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.';
+          } else {
+            await waitForCaptureFrame(rn);
+            if (captureGenRef.current !== gen) {
+              return { generation: gen, imageDataUrl: null, captureError: null };
+            }
+            imageDataUrl = await viewShot.captureScreen({
+              format: 'png',
+              result: 'base64',
+            });
+          }
+        } catch (captureErr) {
+          const rawErr =
+            captureErr instanceof Error
+              ? captureErr.message
+              : 'Failed to capture screenshot';
+          if (/rnviewshot|native module|cannot be null/i.test(rawErr)) {
+            captureError =
+              'react-native-view-shot native module unavailable — rebuild your Expo dev client.';
+          } else {
+            captureError = rawErr;
+          }
+        }
+
+        const result = { generation: gen, imageDataUrl, captureError };
+        if (captureGenRef.current === gen) {
+          // Replace any previous in-memory capture with the latest snapshot.
+          cachedCaptureRef.current = result;
+          pendingCaptureRef.current = null;
+          console.log(
+            '[circle-to-fix] capture done ' +
+              JSON.stringify({
+                reason,
+                gen,
+                bytes: imageDataUrl?.length ?? 0,
+                error: captureError,
+              })
+          );
+          if (!savingRef.current) {
+            setCapturing(false);
+            if (!dockRevealedRef.current && strokesRef.current.length > 0) {
+              dockRevealedRef.current = true;
+              setDockRevealed(true);
+            }
+          }
+        }
+        return result;
+      })();
+
+      pendingCaptureRef.current = promise;
+      return promise;
+    },
+    [rn]
+  );
 
   const startStroke = useCallback(
     (pt: NativePoint | null) => {
@@ -1122,8 +1283,9 @@ function NativeFeedbackOverlayInner({
     if (nextStrokes.length !== strokesRef.current.length) {
       strokesRef.current = nextStrokes;
       setStrokes(nextStrokes);
+      void triggerStrokeCapture('stroke');
     }
-  }, []);
+  }, [triggerStrokeCapture]);
 
   const drawPanGesture = useMemo(() => {
     if (!rnghMod) return null;
@@ -1358,240 +1520,293 @@ function NativeFeedbackOverlayInner({
     });
   }, [handlePillDragUpdate, handlePillTap, rn]);
 
-  const handleSave = useCallback(async () => {
-    if (!rn || strokesRef.current.length === 0 || savingRef.current) return;
-    savingRef.current = true;
-    setSaving(true);
-    const resolvedEndpoint =
-      endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
-    const resolvedToken = token ?? readNativeEnvToken();
-    console.log(
-      '[circle-to-fix] save start ' +
-        JSON.stringify({
-          endpoint: resolvedEndpoint,
-          strokes: strokesRef.current.length,
-          hasToken: Boolean(resolvedToken),
-        })
-    );
-
-    const savedStrokes = strokesRef.current;
-    const savedNote = note;
-    let clearedAfterCapture = false;
-
-    try {
-      // Lazily load react-native-view-shot before hiding chrome
-      const viewShot = await loadViewShot();
-      if (!viewShot) {
-        console.warn('[circle-to-fix] loadViewShot returned null');
-        showToast(
-          'err',
-          'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.'
-        );
-        return;
-      }
-
-      // Dismiss keyboard while dock stays stationary (keyboardDidHide is
-      // ignored while savingRef is true) so the dock does not vanish long
-      // before the circle is cleared.
-      if (keyboardHeightRef.current > 0) {
-        rn.Keyboard.dismiss();
-        await new Promise<void>((resolve) => setTimeout(resolve, 140));
-      }
-
-      // Hide overlay chrome for the minimal capture shutter while keeping the
-      // red SVG strokes visible in the screenshot.
-      console.log('[circle-to-fix] save dock hide');
-      setCapturing(true);
-      await waitForCaptureFrame(rn);
-
-      let imageDataUrl: string | null = null;
-      let captureError: string | null = null;
-      try {
-        imageDataUrl = await viewShot.captureScreen({
-          format: 'png',
-          result: 'base64',
-        });
-        console.log(
-          '[circle-to-fix] save capture done ' +
-            JSON.stringify({
-              bytes: imageDataUrl?.length ?? 0,
-              error: null,
-            })
-        );
-      } catch (captureErr) {
-        const rawErr =
-          captureErr instanceof Error
-            ? captureErr.message
-            : 'Failed to capture screenshot';
-        if (/rnviewshot|native module|cannot be null/i.test(rawErr)) {
-          captureError =
-            'react-native-view-shot native module unavailable — rebuild your Expo dev client.';
-        } else {
-          captureError = rawErr;
-        }
-        console.warn(
-          '[circle-to-fix] save capture done ' +
-            JSON.stringify({ bytes: 0, error: captureError })
-        );
-      }
-
-      // Clear strokes, note, armed state, and capture flag in one synchronous
-      // batch right after capture so the circle never lingers and the dock
-      // never remounts/flickers during the network request.
-      console.log('[circle-to-fix] save clearAll');
-      clearedAfterCapture = true;
-      strokesRef.current = [];
-      activeStrokeRef.current = null;
-      setStrokes([]);
-      setActiveStroke(null);
-      setNote('');
-      setArmed(false);
-      setCapturing(false);
-
-      let appState: Record<string, unknown> | null = null;
-      if (getAppState) {
-        try {
-          appState = getAppState();
-        } catch (stateErr) {
-          appState = {
-            _error:
-              stateErr instanceof Error
-                ? stateErr.message
-                : 'Failed to read appState',
-          };
-        }
-      }
-
-      const payload = buildNativeFeedbackPayload({
-        imageDataUrl,
-        captureError,
-        note: savedNote,
-        strokes: savedStrokes,
-        screen,
-        platform: rn.Platform.OS,
-        appState,
-      });
-
-      if (onCapture) {
-        await onCapture(payload);
-        showToast(
-          'ok',
-          captureError
-            ? 'Captured (metadata only — screenshot failed)'
-            : 'Captured feedback!'
-        );
-        return;
-      }
-
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (resolvedToken) {
-        headers['X-Feedback-Token'] = resolvedToken;
-      }
-
-      const resp = await fetch(resolvedEndpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-
-      const result = (await resp.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-        id?: string;
-        forwardedToT3?: boolean;
-        t3Error?: string;
-      } | null;
-
+  const handleSubmit = useCallback(
+    async (mode: FeedbackSubmitMode) => {
+      if (!rn || strokesRef.current.length === 0 || savingRef.current) return;
+      savingRef.current = true;
+      setSaving(true);
+      setSubmitMode(mode);
+      const resolvedEndpoint =
+        endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
+      const resolvedToken = token ?? readNativeEnvToken();
+      const inFlightCapture = pendingCaptureRef.current;
       console.log(
-        '[circle-to-fix] save response ' +
+        '[circle-to-fix] save start ' +
           JSON.stringify({
-            status: resp.status,
-            ok: Boolean(resp.ok && result?.ok),
-            id: result?.id ?? null,
-            hasImage: Boolean(imageDataUrl),
+            mode,
+            endpoint: resolvedEndpoint,
+            strokes: strokesRef.current.length,
+            hasToken: Boolean(resolvedToken),
+            hasCached: Boolean(cachedCaptureRef.current?.imageDataUrl),
+            inFlight: Boolean(inFlightCapture),
           })
       );
 
-      if (!resp.ok || !result?.ok) {
-        const serverMsg =
-          typeof result?.error === 'string' && result.error.trim()
-            ? result.error.trim()
-            : `Server responded ${resp.status}`;
-        throw new Error(serverMsg);
-      }
+      const savedStrokes = strokesRef.current;
+      const savedNote = note;
+      let clearedAfterCapture = false;
 
-      const idLabel = `#${result.id ?? '?'}`;
+      try {
+        if (inFlightCapture) {
+          await inFlightCapture;
+        }
 
-      if (result.forwardedToT3) {
-        showToast(
-          'ok',
-          captureError
-            ? `Sent ${idLabel} to T3 Code (metadata only)`
-            : `Sent ${idLabel} to T3 Code`
-        );
-      } else if (result.t3Error) {
-        showToast(
-          'err',
-          `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`
-        );
-      } else {
-        showToast(
-          'ok',
-          captureError
-            ? `Saved ${idLabel} to .feedback/ (metadata only)`
-            : `Saved ${idLabel} to .feedback/`
-        );
-      }
-    } catch (err) {
-      if (clearedAfterCapture) {
-        strokesRef.current = savedStrokes;
-        setStrokes(savedStrokes);
-        setNote(savedNote);
-      }
-      const msg = err instanceof Error ? err.message : 'Failed to save';
-      const lower = msg.toLowerCase();
-      const isNetworkError =
-        lower.includes('network') ||
-        lower.includes('fetch') ||
-        lower.includes('load failed') ||
-        lower.includes('connect');
-      if (isNetworkError) {
-        const isLocalEndpoint =
-          /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
-            resolvedEndpoint
+        let imageDataUrl: string | null =
+          cachedCaptureRef.current?.imageDataUrl ?? null;
+        let captureError: string | null =
+          cachedCaptureRef.current?.captureError ?? null;
+
+        if (imageDataUrl) {
+          console.log(
+            '[circle-to-fix] save using cached capture ' +
+              JSON.stringify({ bytes: imageDataUrl.length })
           );
-        if (isLocalEndpoint) {
+        } else {
+          // Fallback to hide -> capture -> clear when the stroke-time capture
+          // was unavailable or failed.
+          const viewShot = await loadViewShot();
+          if (!viewShot) {
+            console.warn('[circle-to-fix] loadViewShot returned null');
+            showToast(
+              'err',
+              'Missing react-native-view-shot — install it and rebuild your dev client to capture screenshots.'
+            );
+            return;
+          }
+
+          if (keyboardHeightRef.current > 0) {
+            rn.Keyboard.dismiss();
+            await new Promise<void>((resolve) => setTimeout(resolve, 140));
+          }
+
+          console.log('[circle-to-fix] save dock hide');
+          setCapturing(true);
+          await waitForCaptureFrame(rn);
+
+          try {
+            imageDataUrl = await viewShot.captureScreen({
+              format: 'png',
+              result: 'base64',
+            });
+            captureError = null;
+            console.log(
+              '[circle-to-fix] save capture done ' +
+                JSON.stringify({
+                  bytes: imageDataUrl?.length ?? 0,
+                  error: null,
+                })
+            );
+          } catch (captureErr) {
+            const rawErr =
+              captureErr instanceof Error
+                ? captureErr.message
+                : 'Failed to capture screenshot';
+            if (/rnviewshot|native module|cannot be null/i.test(rawErr)) {
+              captureError =
+                'react-native-view-shot native module unavailable — rebuild your Expo dev client.';
+            } else {
+              captureError = rawErr;
+            }
+            console.warn(
+              '[circle-to-fix] save capture done ' +
+                JSON.stringify({ bytes: 0, error: captureError })
+            );
+          }
+        }
+
+        // Clear strokes, dock, note, armed state, and cached image in ONE
+        // atomic synchronous update so input and circle vanish in the same frame.
+        console.log('[circle-to-fix] save clearAll');
+        clearedAfterCapture = true;
+        captureGenRef.current += 1;
+        cachedCaptureRef.current = null;
+        pendingCaptureRef.current = null;
+        dockRevealedRef.current = false;
+        strokesRef.current = [];
+        activeStrokeRef.current = null;
+        setStrokes([]);
+        setActiveStroke(null);
+        setNote('');
+        setArmed(false);
+        setDockRevealed(false);
+        setCapturing(false);
+        rn.Keyboard.dismiss();
+
+        let appState: Record<string, unknown> | null = null;
+        if (getAppState) {
+          try {
+            appState = getAppState();
+          } catch (stateErr) {
+            appState = {
+              _error:
+                stateErr instanceof Error
+                  ? stateErr.message
+                  : 'Failed to read appState',
+            };
+          }
+        }
+
+        const payload = {
+          ...buildNativeFeedbackPayload({
+            imageDataUrl,
+            captureError,
+            note: savedNote,
+            strokes: savedStrokes,
+            screen,
+            platform: rn.Platform.OS,
+            appState,
+          }),
+          mode,
+        };
+
+        if (onCapture) {
+          await onCapture(payload);
+          showToast(
+            'ok',
+            captureError
+              ? 'Captured (metadata only — screenshot failed)'
+              : 'Captured feedback!'
+          );
+          return;
+        }
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (resolvedToken) {
+          headers['X-Feedback-Token'] = resolvedToken;
+        }
+
+        const resp = await fetch(resolvedEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+
+        const result = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          id?: string;
+          threadId?: string | null;
+          sentToT3?: boolean;
+          forwardedToT3?: boolean;
+          t3Error?: string;
+        } | null;
+
+        console.log(
+          '[circle-to-fix] save response ' +
+            JSON.stringify({
+              mode,
+              status: resp.status,
+              ok: Boolean(resp.ok && result?.ok),
+              id: result?.id ?? null,
+              threadId: result?.threadId ?? null,
+              hasImage: Boolean(imageDataUrl),
+            })
+        );
+
+        if (!resp.ok || !result?.ok) {
+          const serverMsg =
+            typeof result?.error === 'string' && result.error.trim()
+              ? result.error.trim()
+              : `Server responded ${resp.status}`;
+          throw new Error(serverMsg);
+        }
+
+        const idLabel = `#${result.id ?? '?'}`;
+
+        if (mode === 'send') {
+          if (result.sentToT3) {
+            const shortThread = formatShortThreadId(result.threadId);
+            const suffix = shortThread ? ` ${shortThread}` : '';
+            showToast(
+              'ok',
+              captureError
+                ? `Sent to new thread${suffix} (metadata only)`
+                : `Sent to new thread${suffix}`
+            );
+          } else {
+            showToast(
+              'err',
+              `Saved ${idLabel}, but Send failed: ${result.t3Error || 'T3 unavailable'}`
+            );
+          }
+        } else if (result.forwardedToT3) {
+          showToast(
+            'ok',
+            captureError
+              ? `Sent ${idLabel} to T3 Code (metadata only)`
+              : `Sent ${idLabel} to T3 Code`
+          );
+        } else if (result.t3Error) {
           showToast(
             'err',
-            `Cannot reach ${resolvedEndpoint} — on a phone, pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+            `Saved ${idLabel}, but T3 send failed: ${result.t3Error}`
           );
         } else {
           showToast(
-            'err',
-            `Cannot reach feedback server at ${resolvedEndpoint} — run: npx circle-to-fix --host 0.0.0.0`
+            'ok',
+            captureError
+              ? `Saved ${idLabel} to .feedback/ (metadata only)`
+              : `Saved ${idLabel} to .feedback/`
           );
         }
-      } else {
-        showToast('err', `Save failed: ${msg}`);
+      } catch (err) {
+        if (clearedAfterCapture) {
+          strokesRef.current = savedStrokes;
+          dockRevealedRef.current = true;
+          setStrokes(savedStrokes);
+          setDockRevealed(true);
+          setNote(savedNote);
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to save';
+        const lower = msg.toLowerCase();
+        const isNetworkError =
+          lower.includes('network') ||
+          lower.includes('fetch') ||
+          lower.includes('load failed') ||
+          lower.includes('connect');
+        if (isNetworkError) {
+          const isLocalEndpoint =
+            /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\b/i.test(
+              resolvedEndpoint
+            );
+          if (isLocalEndpoint) {
+            showToast(
+              'err',
+              `Cannot reach ${resolvedEndpoint} — on a phone, pass your machine's LAN IP to endpoint and start the server with --host 0.0.0.0`
+            );
+          } else {
+            showToast(
+              'err',
+              `Cannot reach feedback server at ${resolvedEndpoint} — run: npx circle-to-fix --host 0.0.0.0`
+            );
+          }
+        } else {
+          showToast(
+            'err',
+            `${mode === 'send' ? 'Send' : 'Save'} failed: ${msg}`
+          );
+        }
+      } finally {
+        savingRef.current = false;
+        setCapturing(false);
+        setSaving(false);
+        setSubmitMode(null);
       }
-    } finally {
-      savingRef.current = false;
-      setCapturing(false);
-      setSaving(false);
-    }
-  }, [
-    endpoint,
-    getAppState,
-    note,
-    onCapture,
-    rn,
-    screen,
-    setArmed,
-    showToast,
-    token,
-  ]);
+    },
+    [
+      endpoint,
+      getAppState,
+      note,
+      onCapture,
+      rn,
+      screen,
+      setArmed,
+      showToast,
+      token,
+    ]
+  );
 
   const allStrokes = useMemo(
     () => (activeStroke ? [...strokes, activeStroke] : strokes),
@@ -1719,6 +1934,9 @@ function NativeFeedbackOverlayInner({
           bottomOffset,
           pillSafeTop
         );
+  if (armedPillActive) {
+    lastArmedPosRef.current = anchorArmedPos;
+  }
 
   const centeredCrossIcon = (
     <View
@@ -1911,13 +2129,17 @@ function NativeFeedbackOverlayInner({
   })();
 
   const dockBottomAnim = dockBottomAnimRef.current;
-  const dockOpacityAnim = dockOpacityAnimRef.current;
+  const dockMorphAnim = dockMorphAnimRef.current;
   const canAnimateDock = Boolean(
-    AnimatedView && dockBottomAnim && dockOpacityAnim
+    AnimatedView && dockBottomAnim && dockMorphAnim
   );
-  const DockContainer =
+  const DockOuterContainer =
     canAnimateDock && AnimatedView ? AnimatedView : View;
-  const dockContainerStyle = {
+  const DockCardContainer =
+    canAnimateDock && AnimatedView ? AnimatedView : View;
+  const morphStart = dockMorphStartRef.current;
+
+  const dockOuterStyle = {
     position: 'absolute' as const,
     left: 16,
     right: 16,
@@ -1926,19 +2148,67 @@ function NativeFeedbackOverlayInner({
       : canAnimateDock && dockBottomAnim
         ? { bottom: dockBottomAnim }
         : { bottom: dockBottom }),
-    ...(canAnimateDock && dockOpacityAnim ? { opacity: dockOpacityAnim } : {}),
+    // Hide the dock for the single recapture frame (e.g. 2nd circle or Undo)
+    // without unmounting TextInput so the keyboard never bounces.
+    ...(capturing ? { opacity: 0 } : {}),
+  };
+
+  const dockCardStyle = {
     backgroundColor: 'rgba(14, 14, 18, 0.96)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
+    borderWidth: 1.5,
+    borderColor: '#FF2D55',
     borderRadius: 18,
-    padding: 12,
-    gap: 10,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 10,
+    gap: 8,
     shadowColor: '#000000',
     shadowOpacity: 0.65,
     shadowRadius: 20,
     shadowOffset: { width: 0, height: 10 },
     elevation: 14,
+    ...(canAnimateDock && dockMorphAnim
+      ? {
+          opacity: dockMorphAnim.interpolate({
+            inputRange: [0, 0.2, 1],
+            outputRange: [0.35, 1, 1],
+            extrapolate: 'clamp',
+          }),
+          transform: [
+            {
+              translateX: dockMorphAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [morphStart.translateX, 0],
+                extrapolate: 'clamp',
+              }),
+            },
+            {
+              translateY: dockMorphAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [morphStart.translateY, 0],
+                extrapolate: 'clamp',
+              }),
+            },
+            {
+              scaleX: dockMorphAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [morphStart.scaleX, 1],
+                extrapolate: 'clamp',
+              }),
+            },
+            {
+              scaleY: dockMorphAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [morphStart.scaleY, 1],
+                extrapolate: 'clamp',
+              }),
+            },
+          ],
+        }
+      : {}),
   };
+
+  const showSendButton = canSend && !onCapture;
 
   // Fixed, steady toast bottom offset cleanly above the bottom pill row so the
   // toast never rides up/down with the keyboard or snaps when the dock closes.
@@ -2111,126 +2381,167 @@ function NativeFeedbackOverlayInner({
         </View>
       )}
 
-      {/* Floating note dock once at least one circle is drawn (hidden during capture) */}
-      {dockVisible && (
-        <DockContainer style={dockContainerStyle}>
-          <TextInput
-            ref={noteInputRef}
-            value={note}
-            onChangeText={setNote}
-            placeholder="What should change?"
-            placeholderTextColor="rgba(255, 255, 255, 0.45)"
-            multiline
-            editable={!saving}
-            style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
-              color: '#FFFFFF',
-              borderWidth: 1,
-              borderColor: 'rgba(255, 255, 255, 0.14)',
-              borderRadius: 10,
-              paddingHorizontal: 12,
-              paddingVertical: 10,
-              fontSize: 16,
-              lineHeight: 22,
-              minHeight: 44,
-              maxHeight: 140,
-              textAlignVertical: 'top',
-            }}
-          />
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              gap: 8,
-            }}
-          >
-            <Pressable
-              onPress={() => {
-                if (strokes.length <= 1) {
-                  clearAll();
-                } else {
-                  setStrokes((prev) => prev.slice(0, -1));
-                }
-              }}
-              disabled={saving}
-              accessibilityRole="button"
-              accessibilityLabel="Undo last stroke"
+      {/* Floating note dock once at least one circle is drawn & captured */}
+      {dockMounted && (
+        <DockOuterContainer
+          pointerEvents={capturing ? 'none' : 'box-none'}
+          style={dockOuterStyle}
+        >
+          <DockCardContainer style={dockCardStyle}>
+            <TextInput
+              ref={noteInputRef}
+              value={note}
+              onChangeText={setNote}
+              placeholder="What should change?"
+              placeholderTextColor="rgba(255, 255, 255, 0.45)"
+              multiline
+              editable={!saving}
               style={{
-                minHeight: 44,
-                minWidth: 64,
-                paddingHorizontal: 14,
-                borderRadius: 10,
-                backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                backgroundColor: 'transparent',
+                color: '#FFFFFF',
+                borderWidth: 0,
+                paddingHorizontal: 2,
+                paddingVertical: 4,
+                fontSize: 16,
+                lineHeight: 22,
+                minHeight: 38,
+                maxHeight: 140,
+                textAlignVertical: 'top',
+              }}
+            />
+            <View
+              style={{
+                flexDirection: 'row',
                 alignItems: 'center',
-                justifyContent: 'center',
-                opacity: saving ? 0.5 : 1,
+                justifyContent: 'space-between',
+                gap: 8,
               }}
             >
-              <Text
+              <Pressable
+                onPress={() => {
+                  if (strokesRef.current.length <= 1) {
+                    clearAll();
+                  } else {
+                    const nextStrokes = strokesRef.current.slice(0, -1);
+                    strokesRef.current = nextStrokes;
+                    setStrokes(nextStrokes);
+                    void triggerStrokeCapture('undo');
+                  }
+                }}
+                disabled={saving}
+                accessibilityRole="button"
+                accessibilityLabel="Undo last stroke"
                 style={{
-                  color: '#F4F4F5',
-                  fontSize: 14,
-                  fontWeight: '600',
+                  minHeight: 38,
+                  paddingHorizontal: 10,
+                  borderRadius: 10,
+                  backgroundColor: 'transparent',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: saving ? 0.45 : 0.8,
                 }}
               >
-                Undo
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={clearAll}
-              disabled={saving}
-              accessibilityRole="button"
-              accessibilityLabel="Cancel feedback"
-              style={{
-                minHeight: 44,
-                minWidth: 64,
-                paddingHorizontal: 14,
-                borderRadius: 10,
-                backgroundColor: 'rgba(255, 255, 255, 0.1)',
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: saving ? 0.5 : 1,
-              }}
-            >
-              <Text
+                <Text
+                  style={{
+                    color: 'rgba(244, 244, 245, 0.78)',
+                    fontSize: 13.5,
+                    fontWeight: '600',
+                  }}
+                >
+                  Undo
+                </Text>
+              </Pressable>
+              <View
                 style={{
-                  color: '#F4F4F5',
-                  fontSize: 14,
-                  fontWeight: '600',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 8,
                 }}
               >
-                Cancel
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => void handleSave()}
-              disabled={saving}
-              accessibilityRole="button"
-              accessibilityLabel="Save feedback"
-              style={{
-                minHeight: 44,
-                minWidth: 72,
-                paddingHorizontal: 18,
-                borderRadius: 10,
-                backgroundColor: '#FF2D55',
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: saving ? 0.7 : 1,
-              }}
-            >
-              <Text
-                style={{
-                  color: '#FFFFFF',
-                  fontSize: 14,
-                  fontWeight: '700',
-                }}
-              >
-                {saving ? 'Saving…' : 'Save'}
-              </Text>
-            </Pressable>
-          </View>
-        </DockContainer>
+                <Pressable
+                  onPress={clearAll}
+                  disabled={saving}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel feedback"
+                  style={{
+                    minHeight: 40,
+                    paddingHorizontal: 12,
+                    borderRadius: 10,
+                    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: saving ? 0.5 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: '#F4F4F5',
+                      fontSize: 14,
+                      fontWeight: '600',
+                    }}
+                  >
+                    Cancel
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleSubmit('save')}
+                  disabled={saving}
+                  accessibilityRole="button"
+                  accessibilityLabel="Save feedback"
+                  style={{
+                    minHeight: 40,
+                    paddingHorizontal: showSendButton ? 14 : 18,
+                    borderRadius: 10,
+                    backgroundColor: showSendButton
+                      ? 'rgba(255, 255, 255, 0.14)'
+                      : '#FF2D55',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: saving ? 0.7 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: '#FFFFFF',
+                      fontSize: 14,
+                      fontWeight: showSendButton ? '600' : '700',
+                    }}
+                  >
+                    {saving && submitMode === 'save' ? 'Saving…' : 'Save'}
+                  </Text>
+                </Pressable>
+                {showSendButton && (
+                  <Pressable
+                    onPress={() => void handleSubmit('send')}
+                    disabled={saving}
+                    accessibilityRole="button"
+                    accessibilityLabel="Send feedback to new T3 thread"
+                    style={{
+                      minHeight: 40,
+                      paddingHorizontal: 16,
+                      borderRadius: 10,
+                      backgroundColor: '#FF2D55',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: saving ? 0.7 : 1,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: '#FFFFFF',
+                        fontSize: 14,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {saving && submitMode === 'send' ? 'Sending…' : 'Send'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          </DockCardContainer>
+        </DockOuterContainer>
       )}
 
       {/* Confirmation / error toast (hidden during capture) */}

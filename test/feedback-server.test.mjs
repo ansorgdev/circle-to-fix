@@ -13,11 +13,18 @@ import {
 import {
   buildAgentPrompt,
   buildFeedbackEndpoint,
+  buildT3StartThreadArgs,
+  buildT3ThreadTitle,
   createFeedbackServer,
   DEFAULT_PORT,
+  DEFAULT_T3_MODEL,
+  DEFAULT_T3_OPTIONS,
+  DEFAULT_T3_PROVIDER,
   findAvailablePort,
   isOriginAllowed,
+  isT3BinAvailable,
   parseArgs,
+  parseT3ThreadIdFromOutput,
   resolveSessionToken,
 } from '../scripts/feedback-server.mjs';
 
@@ -1174,5 +1181,277 @@ describe('buildWindowsShellCommand', () => {
       ]),
       '"C:\\Program Files\\nodejs\\npx.cmd" vite --config "my config.ts" "--title=a&b"'
     );
+  });
+});
+
+describe('Send to new T3 thread (capabilities, CLI args, and /send route)', () => {
+  it('parses --t3-project, --t3-provider, --t3-model, and --t3-option with sensible defaults', () => {
+    const def = parseArgs([], {});
+    assert.equal(def.t3Project, '');
+    assert.equal(def.t3Provider, DEFAULT_T3_PROVIDER);
+    assert.equal(def.t3Model, DEFAULT_T3_MODEL);
+    assert.deepEqual(def.t3Options, DEFAULT_T3_OPTIONS);
+
+    const custom = parseArgs(
+      [
+        '--t3-project',
+        '/workspace/my-app',
+        '--t3-provider',
+        'codex',
+        '--t3-model',
+        'gpt-5',
+        '--t3-option',
+        'reasoningEffort=high',
+        '--t3-option',
+        'fastMode=true',
+      ],
+      {}
+    );
+    assert.equal(custom.t3Project, '/workspace/my-app');
+    assert.equal(custom.t3Provider, 'codex');
+    assert.equal(custom.t3Model, 'gpt-5');
+    assert.deepEqual(custom.t3Options, [
+      'reasoningEffort=high',
+      'fastMode=true',
+    ]);
+
+    const fromEnv = parseArgs([], {
+      FEEDBACK_T3_PROJECT: '/env/proj',
+      FEEDBACK_T3_PROVIDER: 'claude',
+      FEEDBACK_T3_MODEL: 'claude-sonnet',
+      FEEDBACK_T3_OPTION: 'effort=high,budget=2',
+    });
+    assert.equal(fromEnv.t3Project, '/env/proj');
+    assert.equal(fromEnv.t3Provider, 'claude');
+    assert.equal(fromEnv.t3Model, 'claude-sonnet');
+    assert.deepEqual(fromEnv.t3Options, ['effort=high', 'budget=2']);
+  });
+
+  it('builds t3 thread start titles, CLI args, and parses thread IDs from stdout', () => {
+    assert.equal(buildT3ThreadTitle({ id: '007', note: '' }), 'UI Feedback #007');
+    assert.equal(
+      buildT3ThreadTitle({ id: '007', note: 'Fix button alignment\nsecond line' }),
+      'Feedback #007: Fix button alignment'
+    );
+    const longNote = 'x'.repeat(80);
+    const longTitle = buildT3ThreadTitle({ id: '008', note: longNote });
+    assert.ok(longTitle.startsWith('Feedback #008: '));
+    assert.ok(longTitle.endsWith('…'));
+
+    assert.deepEqual(
+      buildT3StartThreadArgs({
+        project: '/repo/app',
+        title: 'Feedback #001: Align badge',
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+        options: ['thought_level=medium'],
+      }),
+      [
+        'thread',
+        'start',
+        '--title',
+        'Feedback #001: Align badge',
+        '--provider',
+        'antigravity',
+        '--model',
+        'gemini-4-neon',
+        '--option',
+        'thought_level=medium',
+        '/repo/app',
+        '-',
+      ]
+    );
+
+    assert.equal(parseT3ThreadIdFromOutput('thr_abc12345\n'), 'thr_abc12345');
+    assert.equal(
+      parseT3ThreadIdFromOutput('{"threadId":"thr_json999"}\n'),
+      'thr_json999'
+    );
+    assert.equal(
+      parseT3ThreadIdFromOutput('{"id":"thr_id777"}'),
+      'thr_id777'
+    );
+    assert.equal(parseT3ThreadIdFromOutput('   \n  '), null);
+  });
+
+  it('advertises canSend on /capabilities and /health, and starts a thread via fake t3 binary on POST /send & mode="send"', async () => {
+    const dir = makeTempDir();
+    const captureLogPath = path.join(dir, 't3-invocations.jsonl');
+    const fakeScriptPath = path.join(
+      dir,
+      process.platform === 'win32' ? 'fake-t3.cmd' : 'fake-t3.sh'
+    );
+    const helperNodeScript = path.join(dir, 'fake-t3-runner.mjs');
+    fs.writeFileSync(
+      helperNodeScript,
+      [
+        'import fs from "node:fs";',
+        'const logPath = process.env.FAKE_T3_LOG;',
+        'const chunks = [];',
+        'for await (const c of process.stdin) chunks.push(c);',
+        'const stdin = Buffer.concat(chunks).toString("utf8");',
+        'fs.appendFileSync(logPath, JSON.stringify({ args: process.argv.slice(2), stdin }) + "\\n");',
+        'console.log("thr_fake_987654321");',
+      ].join('\n'),
+      'utf8'
+    );
+
+    if (process.platform === 'win32') {
+      fs.writeFileSync(
+        fakeScriptPath,
+        `@echo off\r\nset "FAKE_T3_LOG=${captureLogPath}"\r\n"${process.execPath}" "${helperNodeScript}" %*\r\n`,
+        'utf8'
+      );
+    } else {
+      fs.writeFileSync(
+        fakeScriptPath,
+        `#!/bin/sh\nFAKE_T3_LOG="${captureLogPath}" exec "${process.execPath}" "${helperNodeScript}" "$@"\n`,
+        { encoding: 'utf8', mode: 0o755 }
+      );
+    }
+
+    assert.equal(isT3BinAvailable(fakeScriptPath), true);
+    assert.equal(
+      isT3BinAvailable(path.join(dir, 'definitely-missing-t3-bin')),
+      false
+    );
+
+    const feedbackDir = path.join(dir, '.feedback');
+    const srv = await startServer({
+      feedbackDir,
+      cwd: dir,
+      token: 'send-secret',
+      t3Bin: fakeScriptPath,
+      t3Project: dir,
+      t3Provider: 'antigravity',
+      t3Model: 'gemini-4-neon',
+      t3Options: ['thought_level=medium'],
+    });
+
+    try {
+      // Unauthenticated /capabilities rejected
+      const unauthCap = await fetch(`${srv.baseUrl}/capabilities`);
+      assert.equal(unauthCap.status, 401);
+
+      // Authenticated /capabilities and /health report canSend: true
+      const capResp = await fetch(`${srv.baseUrl}/capabilities`, {
+        headers: { 'X-Feedback-Token': 'send-secret' },
+      });
+      assert.equal(capResp.status, 200);
+      const capData = await capResp.json();
+      assert.equal(capData.ok, true);
+      assert.equal(capData.canSend, true);
+      assert.equal(capData.t3Provider, 'antigravity');
+      assert.equal(capData.t3Model, 'gemini-4-neon');
+
+      const healthResp = await fetch(`${srv.baseUrl}/health`, {
+        headers: { 'X-Feedback-Token': 'send-secret' },
+      });
+      const healthData = await healthResp.json();
+      assert.equal(healthData.canSend, true);
+
+      // POST /feedback with mode: "send" saves locally AND calls fake t3 binary
+      const sendResp1 = await fetch(`${srv.baseUrl}/feedback`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Feedback-Token': 'send-secret',
+        },
+        body: JSON.stringify({
+          mode: 'send',
+          note: 'Fix card border radius',
+          imageDataUrl: TINY_PNG_DATA_URL,
+          strokeCount: 1,
+        }),
+      });
+      assert.equal(sendResp1.status, 200);
+      const data1 = await sendResp1.json();
+      assert.equal(data1.ok, true);
+      assert.equal(data1.mode, 'send');
+      assert.equal(data1.id, '001');
+      assert.equal(data1.sentToT3, true);
+      assert.equal(data1.threadId, 'thr_fake_987654321');
+      assert.ok(data1.imageFile);
+
+      // POST /send also works directly without mode field in body
+      const sendResp2 = await fetch(`${srv.baseUrl}/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Feedback-Token': 'send-secret',
+        },
+        body: JSON.stringify({
+          note: 'Second send via /send route',
+          strokeCount: 1,
+        }),
+      });
+      assert.equal(sendResp2.status, 200);
+      const data2 = await sendResp2.json();
+      assert.equal(data2.ok, true);
+      assert.equal(data2.mode, 'send');
+      assert.equal(data2.id, '002');
+      assert.equal(data2.sentToT3, true);
+      assert.equal(data2.threadId, 'thr_fake_987654321');
+
+      // Verify fake t3 binary received expected args and piped agentPrompt on stdin
+      const invocations = fs
+        .readFileSync(captureLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.equal(invocations.length, 2);
+      assert.equal(invocations[0].args[0], 'thread');
+      assert.equal(invocations[0].args[1], 'start');
+      assert.ok(invocations[0].args.includes('--provider'));
+      assert.ok(invocations[0].args.includes('antigravity'));
+      assert.ok(invocations[0].args.includes('--model'));
+      assert.ok(invocations[0].args.includes('gemini-4-neon'));
+      assert.ok(invocations[0].args.includes('thought_level=medium'));
+      assert.equal(invocations[0].args.at(-1), '-');
+      assert.ok(invocations[0].stdin.includes('Fix card border radius'));
+      assert.ok(invocations[0].stdin.includes('UI feedback #001'));
+    } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gracefully saves capture and reports clear error when t3 binary is unavailable', async () => {
+    const dir = makeTempDir();
+    const feedbackDir = path.join(dir, '.feedback');
+    const missingBin = path.join(dir, 'nonexistent-t3-binary');
+    const srv = await startServer({
+      feedbackDir,
+      cwd: dir,
+      t3Bin: missingBin,
+    });
+
+    try {
+      const capResp = await fetch(`${srv.baseUrl}/capabilities`);
+      const capData = await capResp.json();
+      assert.equal(capData.ok, true);
+      assert.equal(capData.canSend, false);
+
+      const sendResp = await fetch(`${srv.baseUrl}/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          note: 'Still save even if t3 missing',
+          imageDataUrl: TINY_PNG_DATA_URL,
+          strokeCount: 1,
+        }),
+      });
+      assert.equal(sendResp.status, 200);
+      const data = await sendResp.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.id, '001');
+      assert.equal(data.sentToT3, false);
+      assert.equal(data.threadId, null);
+      assert.ok(typeof data.t3Error === 'string' && data.t3Error.length > 0);
+      assert.ok(fs.existsSync(path.join(feedbackDir, 'latest.json')));
+    } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

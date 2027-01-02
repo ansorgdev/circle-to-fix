@@ -17,6 +17,10 @@ const MAX_STROKE_COUNT = 1000;
 const MAX_APP_STATE_BYTES = 64 * 1024; // 64 KB
 const DEFAULT_MAX_CAPTURES = 50;
 const T3_FORWARD_TIMEOUT_MS = 15000;
+const T3_START_TIMEOUT_MS = 20000;
+export const DEFAULT_T3_PROVIDER = 'antigravity';
+export const DEFAULT_T3_MODEL = 'gemini-4-neon';
+export const DEFAULT_T3_OPTIONS = ['thought_level=medium'];
 
 function printHelp() {
   console.log(`Usage: circle-to-fix [options]
@@ -37,6 +41,14 @@ Options:
                           (default: ${DEFAULT_MAX_CAPTURES}, env: FEEDBACK_MAX_CAPTURES)
   --t3-thread <threadId>  Forward each capture to a T3 Code thread via \`t3 thread send\`
                           (env: FEEDBACK_T3_THREAD)
+  --t3-project <dir>      Project directory/id for Send -> \`t3 thread start\`
+                          (default: current working directory, env: FEEDBACK_T3_PROJECT)
+  --t3-provider <id>      Provider for Send -> \`t3 thread start\`
+                          (default: ${DEFAULT_T3_PROVIDER}, env: FEEDBACK_T3_PROVIDER)
+  --t3-model <slug>       Model for Send -> \`t3 thread start\`
+                          (default: ${DEFAULT_T3_MODEL}, env: FEEDBACK_T3_MODEL)
+  --t3-option <k=v>       Model option for Send (repeatable or comma-separated,
+                          default: ${DEFAULT_T3_OPTIONS.join(',')}, env: FEEDBACK_T3_OPTION)
   --t3-bin <path>         Path to the \`t3\` executable (default: t3, env: FEEDBACK_T3_BIN)
   --on-capture <command>  Shell command to run after each capture
                           (env: FEEDBACK_ON_CAPTURE)
@@ -51,6 +63,13 @@ export function parseArgs(argv, env = process.env) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const envT3Options =
+    typeof env.FEEDBACK_T3_OPTION === 'string' && env.FEEDBACK_T3_OPTION.trim()
+      ? env.FEEDBACK_T3_OPTION.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+
   const envPort =
     typeof env.FEEDBACK_PORT === 'string' ? env.FEEDBACK_PORT.trim() : '';
 
@@ -64,6 +83,11 @@ export function parseArgs(argv, env = process.env) {
     allowOrigins: envOrigins,
     maxCaptures: env.FEEDBACK_MAX_CAPTURES ?? String(DEFAULT_MAX_CAPTURES),
     t3Thread: env.FEEDBACK_T3_THREAD || '',
+    t3Project: env.FEEDBACK_T3_PROJECT || '',
+    t3Provider: env.FEEDBACK_T3_PROVIDER ?? DEFAULT_T3_PROVIDER,
+    t3Model: env.FEEDBACK_T3_MODEL ?? DEFAULT_T3_MODEL,
+    t3Options: envT3Options ? [...envT3Options] : [...DEFAULT_T3_OPTIONS],
+    t3OptionsExplicit: Boolean(envT3Options),
     t3Bin: env.FEEDBACK_T3_BIN || 't3',
     onCapture: env.FEEDBACK_ON_CAPTURE || '',
     help: false,
@@ -117,6 +141,26 @@ export function parseArgs(argv, env = process.env) {
       case '--t3-thread':
         opts.t3Thread = nextValue();
         break;
+      case '--t3-project':
+        opts.t3Project = nextValue();
+        break;
+      case '--t3-provider':
+        opts.t3Provider = nextValue();
+        break;
+      case '--t3-model':
+        opts.t3Model = nextValue();
+        break;
+      case '--t3-option': {
+        if (!opts.t3OptionsExplicit) {
+          opts.t3Options = [];
+          opts.t3OptionsExplicit = true;
+        }
+        for (const entry of nextValue().split(',')) {
+          const trimmed = entry.trim();
+          if (trimmed) opts.t3Options.push(trimmed);
+        }
+        break;
+      }
       case '--t3-bin':
         opts.t3Bin = nextValue();
         break;
@@ -215,6 +259,253 @@ function quoteForCmdExe(arg) {
     throw new Error('Argument contains invalid control characters');
   }
   return `"${arg.replace(/"/g, '""')}"`;
+}
+
+function resolveExecutableOnPosix(command) {
+  const trimmed = typeof command === 'string' ? command.trim() : '';
+  if (!trimmed) return null;
+  if (trimmed.includes('/')) {
+    try {
+      fs.accessSync(trimmed, fs.constants.X_OK);
+      return fs.statSync(trimmed).isFile() ? trimmed : null;
+    } catch {
+      return null;
+    }
+  }
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, trimmed);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // continue searching PATH
+    }
+  }
+  return null;
+}
+
+export function isT3BinAvailable(t3Bin = 't3') {
+  const trimmed = typeof t3Bin === 'string' ? t3Bin.trim() : '';
+  if (!trimmed) return false;
+  if (process.platform === 'win32') {
+    return resolveExecutableOnWindows(trimmed) !== null;
+  }
+  return resolveExecutableOnPosix(trimmed) !== null;
+}
+
+function spawnT3Cli(t3Bin, args, { cwd = process.cwd() } = {}) {
+  if (process.platform === 'win32') {
+    const resolved = resolveExecutableOnWindows(t3Bin);
+    if (!resolved) {
+      const err = new Error(`\`${t3Bin}\` CLI not found on PATH`);
+      err.code = 'ENOENT';
+      throw err;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    if (ext === '.cmd' || ext === '.bat') {
+      const comspec = process.env.ComSpec || 'cmd.exe';
+      const cmdLine = [quoteForCmdExe(resolved), ...args.map(quoteForCmdExe)].join(' ');
+      return spawn(comspec, ['/d', '/s', '/c', `"${cmdLine}"`], {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsVerbatimArguments: true,
+      });
+    }
+    return spawn(resolved, args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }
+  return spawn(t3Bin, args, {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+export function buildT3ThreadTitle(record) {
+  const id = record && record.id ? String(record.id) : '?';
+  const rawNote =
+    record && typeof record.note === 'string' ? record.note.trim() : '';
+  if (!rawNote) {
+    return `UI Feedback #${id}`;
+  }
+  const firstLine = rawNote.split(/\r?\n/)[0].replace(/\s+/g, ' ').trim();
+  if (!firstLine) {
+    return `UI Feedback #${id}`;
+  }
+  const clipped =
+    firstLine.length > 60 ? `${firstLine.slice(0, 59)}…` : firstLine;
+  return `Feedback #${id}: ${clipped}`;
+}
+
+export function buildT3StartThreadArgs({
+  project,
+  title,
+  provider = DEFAULT_T3_PROVIDER,
+  model = DEFAULT_T3_MODEL,
+  options = DEFAULT_T3_OPTIONS,
+} = {}) {
+  const resolvedProject =
+    typeof project === 'string' && project.trim() ? project.trim() : '.';
+  const resolvedTitle =
+    typeof title === 'string' && title.trim()
+      ? title.replace(/[\r\n\0]+/g, ' ').trim()
+      : 'UI Feedback';
+  const args = ['thread', 'start', '--title', resolvedTitle];
+
+  const cleanProvider =
+    typeof provider === 'string' ? provider.trim() : '';
+  const cleanModel = typeof model === 'string' ? model.trim() : '';
+  if (cleanProvider && cleanModel) {
+    args.push('--provider', cleanProvider, '--model', cleanModel);
+    if (Array.isArray(options)) {
+      for (const opt of options) {
+        const cleanOpt = typeof opt === 'string' ? opt.trim() : '';
+        if (cleanOpt) {
+          args.push('--option', cleanOpt);
+        }
+      }
+    }
+  } else if (cleanModel) {
+    args.push('--model', cleanModel);
+  }
+
+  args.push(resolvedProject, '-');
+  return args;
+}
+
+export function parseT3ThreadIdFromOutput(stdout) {
+  if (typeof stdout !== 'string') return null;
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const id =
+        typeof parsed?.threadId === 'string'
+          ? parsed.threadId
+          : typeof parsed?.id === 'string'
+            ? parsed.id
+            : null;
+      if (id && id.trim()) return id.trim();
+    } catch {
+      // fall through to plain-text parsing
+    }
+  }
+  const firstLine = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return firstLine || null;
+}
+
+export function startT3Thread(
+  message,
+  record,
+  {
+    t3Bin = 't3',
+    t3Project = '',
+    t3Provider = DEFAULT_T3_PROVIDER,
+    t3Model = DEFAULT_T3_MODEL,
+    t3Options = DEFAULT_T3_OPTIONS,
+    cwd = process.cwd(),
+    timeoutMs = T3_START_TIMEOUT_MS,
+  } = {}
+) {
+  return new Promise((resolve) => {
+    const captureId = record?.id ?? '?';
+    const project =
+      typeof t3Project === 'string' && t3Project.trim()
+        ? t3Project.trim()
+        : cwd;
+    const title = buildT3ThreadTitle(record);
+    const args = buildT3StartThreadArgs({
+      project,
+      title,
+      provider: t3Provider,
+      model: t3Model,
+      options: t3Options,
+    });
+
+    let child;
+    try {
+      child = spawnT3Cli(t3Bin, args, { cwd });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[circle-to-fix] Could not start T3 thread for #${captureId}: ${error}`
+      );
+      resolve({ ok: false, threadId: null, error });
+      return;
+    }
+
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const error = `\`${t3Bin} thread start\` timed out after ${Math.round(timeoutMs / 1000)}s`;
+      console.warn(`[circle-to-fix] ${error} for #${captureId}`);
+      finish({ ok: false, threadId: null, error });
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    child.on('error', (err) => {
+      const error =
+        err && err.code === 'ENOENT'
+          ? `\`${t3Bin}\` CLI not found on PATH`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      console.warn(
+        `[circle-to-fix] Could not start T3 thread for #${captureId}: ${error}`
+      );
+      finish({ ok: false, threadId: null, error });
+    });
+
+    child.on('exit', (code) => {
+      if (code === 0) {
+        const threadId = parseT3ThreadIdFromOutput(stdout);
+        console.log(
+          `[circle-to-fix] Started T3 thread ${threadId ?? '(unknown id)'} for #${captureId}`
+        );
+        finish({ ok: true, threadId });
+      } else {
+        const detail = stderr.trim() || stdout.trim();
+        const error = detail
+          ? `t3 exited ${code}: ${detail.slice(0, 200)}`
+          : `t3 thread start exited with code ${code}`;
+        console.warn(`[circle-to-fix] ${error} for #${captureId}`);
+        finish({ ok: false, threadId: null, error });
+      }
+    });
+
+    child.stdin?.on('error', () => {
+      // ignore EPIPE if child exited early; exit handler reports failure
+    });
+    child.stdin?.end(message, 'utf8');
+  });
 }
 
 export function forwardToT3Thread(
@@ -1085,12 +1376,18 @@ export function createFeedbackServer({
   allowOrigins = [],
   maxCaptures = DEFAULT_MAX_CAPTURES,
   t3Thread = '',
+  t3Project = '',
+  t3Provider = DEFAULT_T3_PROVIDER,
+  t3Model = DEFAULT_T3_MODEL,
+  t3Options = DEFAULT_T3_OPTIONS,
   t3Bin = 't3',
   onCapture = '',
 } = {}) {
   const resolvedDir = feedbackDir
     ? path.resolve(cwd, feedbackDir)
     : path.join(cwd, '.feedback');
+  const resolvedT3Project = t3Project ? path.resolve(cwd, t3Project) : cwd;
+  const checkCanSend = () => isT3BinAvailable(t3Bin);
 
   function ensureFeedbackDir() {
     if (!fs.existsSync(resolvedDir)) {
@@ -1216,6 +1513,24 @@ export function createFeedbackServer({
         tokenRequired: Boolean(token),
         t3Thread: t3Thread || null,
         hasOnCapture: Boolean(onCapture),
+        canSend: checkCanSend(),
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && parsedUrl.pathname === '/capabilities') {
+      if (!isTokenValid()) {
+        sendJson(res, 401, {
+          ok: false,
+          error: 'Missing or invalid feedback token.',
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        canSend: checkCanSend(),
+        t3Provider: t3Provider || null,
+        t3Model: t3Model || null,
       });
       return;
     }
@@ -1242,7 +1557,10 @@ export function createFeedbackServer({
       return;
     }
 
-    if (req.method === 'POST' && parsedUrl.pathname === '/feedback') {
+    if (
+      req.method === 'POST' &&
+      (parsedUrl.pathname === '/feedback' || parsedUrl.pathname === '/send')
+    ) {
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
       if (!contentType.startsWith('application/json')) {
         sendJson(res, 415, {
@@ -1263,6 +1581,10 @@ export function createFeedbackServer({
 
       try {
         const data = await readJsonBody(req);
+        const mode =
+          parsedUrl.pathname === '/send' || data.mode === 'send'
+            ? 'send'
+            : 'save';
         ensureFeedbackDir();
 
         const id = getNextId();
@@ -1380,8 +1702,24 @@ export function createFeedbackServer({
         );
 
         let forwardedToT3 = false;
+        let sentToT3 = false;
+        let threadId = null;
         let t3Error = null;
-        if (t3Thread) {
+        if (mode === 'send') {
+          const result = await startT3Thread(agentPrompt, record, {
+            t3Bin,
+            t3Project: resolvedT3Project,
+            t3Provider,
+            t3Model,
+            t3Options,
+            cwd,
+          });
+          sentToT3 = result.ok;
+          threadId = result.threadId ?? null;
+          if (!result.ok) {
+            t3Error = result.error || 'Failed to start T3 Code thread';
+          }
+        } else if (t3Thread) {
           const result = await forwardToT3Thread(t3Thread, agentPrompt, id, {
             t3Bin,
             cwd,
@@ -1399,10 +1737,12 @@ export function createFeedbackServer({
         sendJson(res, 200, {
           ok: true,
           id,
+          mode,
           imageFile: record.imageFile,
           metaFile: record.metaFile,
           agentPrompt,
           forwardedToT3,
+          ...(mode === 'send' ? { sentToT3, threadId } : {}),
           ...(t3Error ? { t3Error } : {}),
         });
       } catch (err) {
@@ -1472,6 +1812,10 @@ async function runCli() {
     ? path.resolve(cli.dir)
     : path.join(process.cwd(), '.feedback');
   const t3Thread = cli.t3Thread.trim();
+  const t3Project = cli.t3Project.trim();
+  const t3Provider = cli.t3Provider.trim();
+  const t3Model = cli.t3Model.trim();
+  const t3Options = Array.isArray(cli.t3Options) ? cli.t3Options : [];
   const t3Bin = cli.t3Bin.trim() || 't3';
   const onCapture = cli.onCapture.trim();
 
@@ -1489,6 +1833,10 @@ async function runCli() {
     allowOrigins: cli.allowOrigins,
     maxCaptures,
     t3Thread,
+    t3Project,
+    t3Provider,
+    t3Model,
+    t3Options,
     t3Bin,
     onCapture,
   });

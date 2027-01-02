@@ -84,6 +84,7 @@ export interface FeedbackCapturePayload {
   viewport: FeedbackViewport;
   url: string;
   appState: Record<string, unknown> | null;
+  mode?: 'save' | 'send';
 }
 
 export interface WebFeedbackOverlayProps {

@@ -25,6 +25,7 @@ import {
   buildNativePillGesture,
   clampPillPosition,
   computeDefaultPillPosition,
+  computeDockMorphStartTransform,
   computeNativeDockBottomOffset,
   computeNativeDockLift,
   computeNormalizedBounds,
@@ -46,6 +47,12 @@ import {
   shouldUpdateDockLift,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
+import {
+  fetchFeedbackCapabilities,
+  formatShortThreadId,
+  mergeDictationTranscript,
+  resolveCapabilitiesEndpoint,
+} from '../src/feedbackClient.ts';
 import {
   TOUCH_MIN_STROKE_DISTANCE_PX,
   isSignificantStroke,
@@ -866,5 +873,90 @@ describe('native movable & collapsible pill helpers', () => {
     assert.equal(estimateInitialKeyboardHeight(Number.NaN, 0), Math.round(844 * 0.36));
     // Reuses last observed keyboard height once known
     assert.equal(estimateInitialKeyboardHeight(891, 314.6), 315);
+  });
+
+  it('computes dock morph start transform from armed chip position to dock card', () => {
+    const transform = computeDockMorphStartTransform({
+      armedPos: { x: 330, y: 780 },
+      layoutBox: { width: 390, height: 844 },
+      dockBottom: 360,
+      dockAtTop: false,
+      estimatedDockHeight: 112,
+    });
+    // Armed chip is at bottom-right (center ~352, 802), dock center is (195, 428)
+    assert.ok(transform.translateX > 100);
+    assert.ok(transform.translateY > 200);
+    assert.ok(transform.scaleX >= 0.12 && transform.scaleX < 0.3);
+    assert.ok(transform.scaleY >= 0.25 && transform.scaleY < 0.6);
+
+    // Falls back gracefully when armedPos is unavailable
+    assert.deepEqual(
+      computeDockMorphStartTransform({
+        armedPos: null,
+        layoutBox: { width: 390, height: 844 },
+        dockBottom: 20,
+        dockAtTop: false,
+      }),
+      { translateX: 0, translateY: 12, scaleX: 0.92, scaleY: 0.92 }
+    );
+  });
+});
+
+describe('feedbackClient helpers (capabilities, thread id, dictation transcript)', () => {
+  it('resolves /capabilities endpoint from /feedback, /send, or base URL while preserving query params', () => {
+    assert.equal(
+      resolveCapabilitiesEndpoint('http://127.0.0.1:4545/feedback'),
+      'http://127.0.0.1:4545/capabilities'
+    );
+    assert.equal(
+      resolveCapabilitiesEndpoint('http://192.168.1.50:4545/send?token=abc'),
+      'http://192.168.1.50:4545/capabilities?token=abc'
+    );
+    assert.equal(
+      resolveCapabilitiesEndpoint('http://localhost:4545/custom'),
+      'http://localhost:4545/custom/capabilities'
+    );
+    assert.equal(resolveCapabilitiesEndpoint('not-a-url'), null);
+  });
+
+  it('formats short thread ids and merges dictation transcripts cleanly', () => {
+    assert.equal(formatShortThreadId('thr_1234567890abcdef'), 'thr_1234');
+    assert.equal(formatShortThreadId('thr_short'), 'thr_short');
+    assert.equal(formatShortThreadId('   '), '');
+    assert.equal(formatShortThreadId(null), '');
+
+    assert.equal(
+      mergeDictationTranscript('Make this button', 'larger', 'please'),
+      'Make this button larger please'
+    );
+    assert.equal(mergeDictationTranscript('', 'fix spacing', ''), 'fix spacing');
+    assert.equal(mergeDictationTranscript('existing note', '', ''), 'existing note');
+  });
+
+  it('fetches capabilities from a running server and degrades safely when unreachable', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'c2f-cap-'));
+    const server = createFeedbackServer({
+      feedbackDir: path.join(dir, '.feedback'),
+      cwd: dir,
+      t3Bin: path.join(dir, 'missing-t3'),
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const caps = await fetchFeedbackCapabilities(
+        `http://127.0.0.1:${port}/feedback`
+      );
+      assert.deepEqual(caps, { canSend: false });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const unreachable = await fetchFeedbackCapabilities(
+      'http://127.0.0.1:1/feedback'
+    );
+    assert.deepEqual(unreachable, { canSend: false });
   });
 });
