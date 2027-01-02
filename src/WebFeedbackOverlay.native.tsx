@@ -617,6 +617,7 @@ function NativeFeedbackOverlayInner({
   const pillMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
   const dockVisibleRef = useRef<boolean>(dockVisible);
   const dockAtTopRef = useRef<boolean>(dockAtTop);
+  const savingRef = useRef<boolean>(saving);
   const dockBottomAnimRef = useRef<RNAnimatedValue | null>(null);
   const dockOpacityAnimRef = useRef<RNAnimatedValue | null>(null);
   const dockAnimRef = useRef<RNCompositeAnimation | null>(null);
@@ -650,6 +651,7 @@ function NativeFeedbackOverlayInner({
   armedPillActiveRef.current = armedPillActive;
   dockVisibleRef.current = dockVisible;
   dockAtTopRef.current = dockAtTop;
+  savingRef.current = saving;
   keyboardHeightRef.current = keyboardHeight;
   svgModRef.current = svgMod;
   screenRef.current = screen;
@@ -886,7 +888,9 @@ function NativeFeedbackOverlayInner({
     // the EditText already clear of the keyboard.
     noteInputFocusTimerRef.current = setTimeout(() => {
       noteInputFocusTimerRef.current = null;
-      noteInputRef.current?.focus?.();
+      if (!savingRef.current && dockVisibleRef.current) {
+        noteInputRef.current?.focus?.();
+      }
     }, 32);
 
     // If no soft keyboard opens (e.g. hardware keyboard), settle cleanly back
@@ -1024,6 +1028,7 @@ function NativeFeedbackOverlayInner({
       }
       keyboardHeightRef.current = 0;
       setKeyboardHeight((prev) => (prev === 0 ? prev : 0));
+      if (savingRef.current) return;
       const baseBottom = computeNativeDockBottomOffset(
         bottomOffsetRef.current,
         0,
@@ -1279,7 +1284,8 @@ function NativeFeedbackOverlayInner({
   }, [handlePillDragUpdate, handlePillTap, rn]);
 
   const handleSave = useCallback(async () => {
-    if (!rn || strokesRef.current.length === 0 || saving) return;
+    if (!rn || strokesRef.current.length === 0 || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     const resolvedEndpoint =
       endpoint ?? readNativeEnvEndpoint() ?? DEFAULT_NATIVE_FEEDBACK_ENDPOINT;
@@ -1294,13 +1300,7 @@ function NativeFeedbackOverlayInner({
     );
 
     try {
-      // Dismiss keyboard before screenshot so it doesn't cover the app
-      if (keyboardHeightRef.current > 0) {
-        rn.Keyboard.dismiss();
-        await new Promise<void>((resolve) => setTimeout(resolve, 140));
-      }
-
-      // Lazily load react-native-view-shot inside the capture path
+      // Lazily load react-native-view-shot before hiding chrome
       const viewShot = await loadViewShot();
       if (!viewShot) {
         console.warn('[circle-to-fix] loadViewShot returned null');
@@ -1311,8 +1311,18 @@ function NativeFeedbackOverlayInner({
         return;
       }
 
-      // Hide overlay chrome (pill/dock/toast) while keeping red SVG strokes visible
+      // Hide overlay chrome (pill/dock/toast) once for the entire capture+send
+      // cycle while keeping red SVG strokes visible so the dock never flickers
+      // or re-focuses TextInput between capture and POST completion.
       setCapturing(true);
+
+      // Dismiss keyboard after hiding chrome so the dock does not visibly jump
+      // down while the keyboard slides out before the screenshot.
+      if (keyboardHeightRef.current > 0) {
+        rn.Keyboard.dismiss();
+        await new Promise<void>((resolve) => setTimeout(resolve, 160));
+      }
+
       await waitForCaptureFrame(rn);
 
       let imageDataUrl: string | null = null;
@@ -1341,8 +1351,6 @@ function NativeFeedbackOverlayInner({
           '[circle-to-fix] Native screenshot capture failed, saving metadata only:',
           captureError
         );
-      } finally {
-        setCapturing(false);
       }
 
       let appState: Record<string, unknown> | null = null;
@@ -1471,6 +1479,7 @@ function NativeFeedbackOverlayInner({
         showToast('err', `Save failed: ${msg}`);
       }
     } finally {
+      savingRef.current = false;
       setCapturing(false);
       setSaving(false);
     }
@@ -1481,7 +1490,6 @@ function NativeFeedbackOverlayInner({
     note,
     onCapture,
     rn,
-    saving,
     screen,
     showToast,
     token,
@@ -1555,7 +1563,6 @@ function NativeFeedbackOverlayInner({
     shadowOpacity: 0.45,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 6 },
-    elevation: 10,
   };
 
   const pillVisualStyle = armedPillActive
@@ -1616,18 +1623,40 @@ function NativeFeedbackOverlayInner({
           pillSafeTop
         );
 
-  const pillVisualContent = armedPillActive ? (
-    <Text
-      allowFontScaling={false}
+  const centeredCrossIcon = (
+    <View
       style={{
-        color: '#FFFFFF',
-        fontSize: 18,
-        fontWeight: '700',
-        lineHeight: 20,
+        width: 16,
+        height: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
       }}
     >
-      ✕
-    </Text>
+      <View
+        style={{
+          position: 'absolute',
+          width: 14,
+          height: 2.25,
+          borderRadius: 2,
+          backgroundColor: '#FFFFFF',
+          transform: [{ rotate: '45deg' }],
+        }}
+      />
+      <View
+        style={{
+          position: 'absolute',
+          width: 14,
+          height: 2.25,
+          borderRadius: 2,
+          backgroundColor: '#FFFFFF',
+          transform: [{ rotate: '-45deg' }],
+        }}
+      />
+    </View>
+  );
+
+  const pillVisualContent = armedPillActive ? (
+    centeredCrossIcon
   ) : (
     <>
       <View
@@ -1706,7 +1735,6 @@ function NativeFeedbackOverlayInner({
       left: anchorArmedPos.x,
       top: anchorArmedPos.y,
       zIndex: 2,
-      elevation: 11,
       width: PILL_ARMED_SIZE,
       height: PILL_ARMED_SIZE,
       borderRadius: PILL_ARMED_SIZE / 2,
@@ -1714,6 +1742,7 @@ function NativeFeedbackOverlayInner({
       justifyContent: 'center' as const,
       borderWidth: 2,
       borderColor: '#FF2D55',
+      backgroundColor: 'transparent',
       transform: [
         {
           translateX: pillProgressAnim.interpolate({
@@ -1747,7 +1776,6 @@ function NativeFeedbackOverlayInner({
       shadowOpacity: 0.5,
       shadowRadius: 12,
       shadowOffset: { width: 0, height: 6 },
-      elevation: 12,
       opacity: pillProgressAnim.interpolate({
         inputRange: [0, 0.35, 1],
         outputRange: [0, 1, 1],
@@ -1756,12 +1784,19 @@ function NativeFeedbackOverlayInner({
     };
 
     // Keeps the red ring visually ~2.2px thick at scale = 14/44 and fades out
-    // smoothly as the crisp 2px armed chip border takes over.
+    // smoothly as the crisp 2px armed chip border takes over. Positioned flush
+    // with the outer 44x44 edge (top/left/right/bottom: -2) so no inner seam
+    // or dot appears on Android.
     const idleRingWeightOverlayStyle = {
-      ...StyleSheet.absoluteFillObject,
+      position: 'absolute' as const,
+      top: -2,
+      left: -2,
+      right: -2,
+      bottom: -2,
       borderRadius: PILL_ARMED_SIZE / 2,
-      borderWidth: 5,
+      borderWidth: 7,
       borderColor: '#FF2D55',
+      backgroundColor: 'transparent',
       opacity: pillProgressAnim.interpolate({
         inputRange: [0, 0.5, 1],
         outputRange: [1, 0, 0],
@@ -1770,6 +1805,8 @@ function NativeFeedbackOverlayInner({
     };
 
     const xGlyphStyle = {
+      alignItems: 'center' as const,
+      justifyContent: 'center' as const,
       opacity: pillProgressAnim.interpolate({
         inputRange: [0, 0.35, 1],
         outputRange: [0, 0, 1],
@@ -1810,19 +1847,7 @@ function NativeFeedbackOverlayInner({
         <AnimatedView style={growingCircleStyle}>
           <AnimatedView style={armedFillStyle} />
           <AnimatedView style={idleRingWeightOverlayStyle} />
-          <AnimatedView style={xGlyphStyle}>
-            <Text
-              allowFontScaling={false}
-              style={{
-                color: '#FFFFFF',
-                fontSize: 18,
-                fontWeight: '700',
-                lineHeight: 20,
-              }}
-            >
-              ✕
-            </Text>
-          </AnimatedView>
+          <AnimatedView style={xGlyphStyle}>{centeredCrossIcon}</AnimatedView>
         </AnimatedView>
       </View>
     );
