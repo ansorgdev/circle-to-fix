@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { createFeedbackServer } from '../scripts/feedback-server.mjs';
 import {
+  MAX_OVERLAY_SCREEN_RATIO,
   NATIVE_DRAW_PAN_CONFIG,
   PILL_ARMED_SIZE,
   PILL_DEFAULT_BOTTOM,
@@ -30,6 +31,8 @@ import {
   readNativeEnvToken,
   repositionPillForSizeChange,
   resolvePillDragStartPosition,
+  resolveSafeOverlaySize,
+  sanitizeWindowSize,
   strokeToSvgPath,
 } from '../src/nativeOverlay.ts';
 import {
@@ -648,6 +651,52 @@ describe('native movable & collapsible pill helpers', () => {
       x: 412 - PILL_EDGE_MARGIN - PILL_IDLE_DEFAULT_WIDTH,
       y: 915 - (10 + PILL_DEFAULT_BOTTOM) - PILL_HEIGHT,
     });
+  });
+
+  it('sanitizes window dimensions and rejects/clamps runaway overlay layout measurements', () => {
+    const screen = { width: 411.05, height: 891.05 };
+    assert.deepEqual(sanitizeWindowSize(screen), { width: 411, height: 891 });
+    assert.deepEqual(sanitizeWindowSize({ width: 0, height: Number.NaN }), {
+      width: 390,
+      height: 844,
+    });
+
+    // Normal measurement within window bounds is preserved (rounded)
+    assert.deepEqual(
+      resolveSafeOverlaySize({ width: 411, height: 850 }, screen),
+      { width: 411, height: 850 }
+    );
+
+    // Unmeasured / invalid overlay falls back to sanitized window size
+    assert.deepEqual(resolveSafeOverlaySize({ width: 0, height: 0 }, screen), {
+      width: 411,
+      height: 891,
+    });
+    assert.deepEqual(resolveSafeOverlaySize(null, screen), {
+      width: 411,
+      height: 891,
+    });
+
+    // Slightly larger than window (<= 1.5x) is capped to window bounds
+    assert.deepEqual(
+      resolveSafeOverlaySize({ width: 450, height: 1000 }, screen),
+      { width: 411, height: 891 }
+    );
+
+    // Runaway doubling (> 1.5x screen, e.g. 1782 / 3564 / 28512) falls back to window size
+    assert.equal(MAX_OVERLAY_SCREEN_RATIO, 1.5);
+    assert.deepEqual(
+      resolveSafeOverlaySize({ width: 411, height: 1782 }, screen),
+      { width: 411, height: 891 }
+    );
+    assert.deepEqual(
+      resolveSafeOverlaySize({ width: 411, height: 28512 }, screen),
+      { width: 411, height: 891 }
+    );
+    assert.deepEqual(
+      resolveSafeOverlaySize({ width: 900, height: 891 }, screen),
+      { width: 411, height: 891 }
+    );
   });
 
   it('preserves pill center when collapsing to 44pt armed chip and expanding back', () => {

@@ -32,6 +32,8 @@ import {
   readNativeEnvToken,
   repositionPillForSizeChange,
   resolvePillDragStartPosition,
+  resolveSafeOverlaySize,
+  sanitizeWindowSize,
   strokeToSvgPath,
 } from './nativeOverlay';
 import {
@@ -320,7 +322,7 @@ interface NativeDrawLayerProps {
   rnghMod: ResolvedGestureHandlerModule | null;
   drawPanGesture: unknown;
   panResponder: RNPanResponderInstance | null;
-  layoutBox: NativeSize;
+  windowBox: NativeSize;
 }
 
 function NativeDrawLayer({
@@ -328,18 +330,18 @@ function NativeDrawLayer({
   rnghMod,
   drawPanGesture,
   panResponder,
-  layoutBox,
+  windowBox,
 }: NativeDrawLayerProps) {
-  const { View, StyleSheet } = rn;
+  const { View } = rn;
   const useRngh = Boolean(rnghMod && drawPanGesture);
   const mode = useRngh ? 'rngh' : 'panResponder';
   const safeWidth =
-    Number.isFinite(layoutBox.width) && layoutBox.width > 0
-      ? Math.round(layoutBox.width)
+    Number.isFinite(windowBox.width) && windowBox.width > 0
+      ? Math.round(windowBox.width)
       : 1;
   const safeHeight =
-    Number.isFinite(layoutBox.height) && layoutBox.height > 0
-      ? Math.round(layoutBox.height)
+    Number.isFinite(windowBox.height) && windowBox.height > 0
+      ? Math.round(windowBox.height)
       : 1;
   const lastLayoutKeyRef = useRef<string>('');
 
@@ -380,15 +382,22 @@ function NativeDrawLayer({
     [mode]
   );
 
+  const absSurfaceStyle = {
+    position: 'absolute' as const,
+    top: 0,
+    left: 0,
+    width: safeWidth,
+    height: safeHeight,
+    overflow: 'hidden' as const,
+    backgroundColor: 'transparent',
+  };
+
   const panResponderLayer = panResponder ? (
     <View
       collapsable={false}
       pointerEvents="auto"
       onLayout={handleSurfaceLayout}
-      style={[
-        StyleSheet.absoluteFillObject,
-        { backgroundColor: 'transparent' },
-      ]}
+      style={absSurfaceStyle}
       {...panResponder.panHandlers}
     />
   ) : null;
@@ -402,10 +411,7 @@ function NativeDrawLayer({
       <View
         collapsable={false}
         pointerEvents="auto"
-        style={[
-          StyleSheet.absoluteFillObject,
-          { backgroundColor: 'transparent' },
-        ]}
+        style={absSurfaceStyle}
       >
         <rnghMod.GestureDetector gesture={drawPanGesture}>
           <View
@@ -515,8 +521,8 @@ function NativeFeedbackOverlayInner({
     ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
     : { width: idlePillWidth, height: PILL_HEIGHT };
 
-  const layoutBox: NativeSize =
-    overlaySize.width > 0 && overlaySize.height > 0 ? overlaySize : screen;
+  const windowBox: NativeSize = sanitizeWindowSize(screen);
+  const layoutBox: NativeSize = resolveSafeOverlaySize(overlaySize, screen);
 
   const pillSafeTop =
     rn &&
@@ -537,43 +543,8 @@ function NativeFeedbackOverlayInner({
         pillSafeTop
       );
 
-  useEffect(() => {
-    console.log(
-      '[circle-to-fix] state ' +
-        JSON.stringify({
-          rn: Boolean(rn),
-          svg: Boolean(svgMod),
-          rngh: Boolean(rnghMod),
-          armed: isArmed,
-          canDraw,
-          pos: resolvedPillPos,
-          dragged: pillPosition !== null,
-          overlay: overlaySize,
-          layout: pillLayoutRef.current,
-          strokes: strokes.length,
-          screen,
-          pillW: idlePillWidth,
-          safeTop: pillSafeTop,
-        })
-    );
-  }, [
-    rn,
-    svgMod,
-    rnghMod,
-    isArmed,
-    canDraw,
-    resolvedPillPos.x,
-    resolvedPillPos.y,
-    pillPosition,
-    overlaySize,
-    strokes.length,
-    screen.width,
-    screen.height,
-    idlePillWidth,
-    pillSafeTop,
-  ]);
-
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const drawUpdateLoggedRef = useRef<boolean>(false);
   const strokesRef = useRef<NativeStroke[]>(strokes);
   const activeStrokeRef = useRef<NativeStroke | null>(activeStroke);
   const isArmedRef = useRef<boolean>(isArmed);
@@ -627,10 +598,10 @@ function NativeFeedbackOverlayInner({
       const toSize: NativeSize = armedPillActive
         ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
         : { width: idlePillWidthRef.current, height: PILL_HEIGHT };
-      const box =
-        overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
-          ? overlaySizeRef.current
-          : screenRef.current;
+      const box = resolveSafeOverlaySize(
+        overlaySizeRef.current,
+        screenRef.current
+      );
       return repositionPillForSizeChange(
         prevPos,
         fromSize,
@@ -742,6 +713,7 @@ function NativeFeedbackOverlayInner({
       {
         onBegin: (evt) => {
           const pt = extractGesturePoint(evt);
+          drawUpdateLoggedRef.current = false;
           console.log('[circle-to-fix] draw begin ' + JSON.stringify(pt));
           startStroke(pt);
         },
@@ -750,7 +722,14 @@ function NativeFeedbackOverlayInner({
           console.log('[circle-to-fix] draw start ' + JSON.stringify(pt));
           extendStroke(pt);
         },
-        onUpdate: (evt) => extendStroke(extractGesturePoint(evt)),
+        onUpdate: (evt) => {
+          const pt = extractGesturePoint(evt);
+          if (pt && !drawUpdateLoggedRef.current) {
+            drawUpdateLoggedRef.current = true;
+            console.log('[circle-to-fix] draw update ' + JSON.stringify(pt));
+          }
+          extendStroke(pt);
+        },
         onEnd: () => {
           console.log(
             '[circle-to-fix] draw end ' +
@@ -808,10 +787,10 @@ function NativeFeedbackOverlayInner({
     const start = pillDragStartRef.current ?? resolvedPillPosRef.current;
     pillDragStartRef.current = start;
     const size = currentPillSizeRef.current;
-    const box =
-      overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
-        ? overlaySizeRef.current
-        : screenRef.current;
+    const box = resolveSafeOverlaySize(
+      overlaySizeRef.current,
+      screenRef.current
+    );
     const nextPos = clampPillPosition(
       { x: start.x + tx, y: start.y + ty },
       size,
@@ -823,10 +802,10 @@ function NativeFeedbackOverlayInner({
   }, []);
 
   const handlePillDragStart = useCallback(() => {
-    const box =
-      overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
-        ? overlaySizeRef.current
-        : screenRef.current;
+    const box = resolveSafeOverlaySize(
+      overlaySizeRef.current,
+      screenRef.current
+    );
     const start = resolvePillDragStartPosition(
       pillPositionRef.current,
       box,
@@ -880,10 +859,10 @@ function NativeFeedbackOverlayInner({
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
-        const box =
-          overlaySizeRef.current.width > 0 && overlaySizeRef.current.height > 0
-            ? overlaySizeRef.current
-            : screenRef.current;
+        const box = resolveSafeOverlaySize(
+          overlaySizeRef.current,
+          screenRef.current
+        );
         pillDragStartRef.current = resolvePillDragStartPosition(
           pillPositionRef.current,
           box,
@@ -1242,19 +1221,32 @@ function NativeFeedbackOverlayInner({
         nativeEvent?: { layout?: { width?: number; height?: number } };
       }) => {
         const l = e?.nativeEvent?.layout;
-        if (l && typeof l.width === 'number' && typeof l.height === 'number' && l.width > 0 && l.height > 0) {
-          const nextW = Math.round(l.width);
-          const nextH = Math.round(l.height);
+        if (
+          l &&
+          typeof l.width === 'number' &&
+          typeof l.height === 'number' &&
+          l.width > 0 &&
+          l.height > 0
+        ) {
+          const safe = resolveSafeOverlaySize(
+            { width: l.width, height: l.height },
+            screenRef.current
+          );
           setOverlaySize((prev) =>
-            prev.width === nextW && prev.height === nextH
+            prev.width === safe.width && prev.height === safe.height
               ? prev
-              : { width: nextW, height: nextH }
+              : safe
           );
         }
       }}
       style={[
         StyleSheet.absoluteFillObject,
         {
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
           zIndex,
           elevation: Math.min(Math.max(0, zIndex), 24),
           backgroundColor: 'transparent',
@@ -1262,26 +1254,44 @@ function NativeFeedbackOverlayInner({
       ]}
     >
       {/* Full-screen touch capture layer while circle mode is active.
-          Keep position:'absolute' OUTSIDE GestureDetector with an explicit-size
-          transparent child so RNGH v3's host GestureDetector gets full-screen
-          bounds without painting any opaque surface over the app. */}
+          Sized strictly from window Dimensions (never from overlaySize onLayout)
+          inside an explicit position:'absolute' wrapper so it can never inflate
+          the overlay root or trigger a layout feedback loop. */}
       {canDraw && (
         <NativeDrawLayer
           rn={rn}
           rnghMod={rnghMod}
           drawPanGesture={drawPanGesture}
           panResponder={panResponder}
-          layoutBox={layoutBox}
+          windowBox={windowBox}
         />
       )}
 
-      {/* Red freehand annotation strokes — kept visible during screenshot capture */}
+      {/* Red freehand annotation strokes — kept visible during screenshot capture.
+          Capped strictly to window Dimensions so SvgView never allocates an
+          oversized native bitmap. */}
       {allStrokes.length > 0 && svgMod && (
-        <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+        <View
+          pointerEvents="none"
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: windowBox.width,
+            height: windowBox.height,
+            overflow: 'hidden',
+          }}
+        >
           <svgMod.Svg
-            width={layoutBox.width}
-            height={layoutBox.height}
-            style={StyleSheet.absoluteFillObject}
+            width={windowBox.width}
+            height={windowBox.height}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: windowBox.width,
+              height: windowBox.height,
+            }}
           >
             {allStrokes.map((stroke, idx) => {
               const d = strokeToSvgPath(stroke);

@@ -98,6 +98,65 @@ export const PILL_HEIGHT = 44;
 export const PILL_IDLE_DEFAULT_WIDTH = 96;
 export const PILL_ARMED_SIZE = 44;
 export const PILL_DRAG_SLOP_PX = 8;
+export const MAX_OVERLAY_SCREEN_RATIO = 1.5;
+
+const FALLBACK_WINDOW_WIDTH = 390;
+const FALLBACK_WINDOW_HEIGHT = 844;
+
+/**
+ * Returns a positive integer `{ width, height }` from window `Dimensions`,
+ * falling back to safe defaults if the metrics are non-finite or non-positive.
+ */
+export function sanitizeWindowSize(
+  screen: { width: number; height: number } | null | undefined
+): NativeSize {
+  const width =
+    screen && Number.isFinite(screen.width) && screen.width > 0
+      ? Math.max(1, Math.round(screen.width))
+      : FALLBACK_WINDOW_WIDTH;
+  const height =
+    screen && Number.isFinite(screen.height) && screen.height > 0
+      ? Math.max(1, Math.round(screen.height))
+      : FALLBACK_WINDOW_HEIGHT;
+  return { width, height };
+}
+
+/**
+ * Resolves a safe overlay layout box from an `onLayout` measurement and the
+ * window `Dimensions`. Ignores/rejects runaway measurements exceeding
+ * `screen * maxRatio` (falling back to `screen`) and caps the result so it
+ * never exceeds the window bounds.
+ */
+export function resolveSafeOverlaySize(
+  measured: { width: number; height: number } | null | undefined,
+  screen: { width: number; height: number } | null | undefined,
+  maxRatio: number = MAX_OVERLAY_SCREEN_RATIO
+): NativeSize {
+  const win = sanitizeWindowSize(screen);
+  if (
+    !measured ||
+    !Number.isFinite(measured.width) ||
+    !Number.isFinite(measured.height) ||
+    measured.width <= 0 ||
+    measured.height <= 0
+  ) {
+    return win;
+  }
+  const safeRatio =
+    Number.isFinite(maxRatio) && maxRatio >= 1
+      ? maxRatio
+      : MAX_OVERLAY_SCREEN_RATIO;
+  if (
+    measured.width > win.width * safeRatio ||
+    measured.height > win.height * safeRatio
+  ) {
+    return win;
+  }
+  return {
+    width: Math.max(1, Math.min(win.width, Math.round(measured.width))),
+    height: Math.max(1, Math.min(win.height, Math.round(measured.height))),
+  };
+}
 
 export interface NormalizedBounds {
   x: number;
