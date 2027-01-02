@@ -9,7 +9,6 @@ import React, {
 import {
   DEFAULT_NATIVE_FEEDBACK_ENDPOINT,
   NATIVE_DOCK_REVEAL_FALLBACK_MS,
-  NATIVE_DOCK_REVEAL_SLIDE_PX,
   NativePoint,
   NativeScreenMetrics,
   NativeSize,
@@ -31,8 +30,8 @@ import {
   clampPillPosition,
   computeDefaultPillPosition,
   computeNativeDockBottomOffset,
-  computeNativeDockLift,
   computePillMorphOriginOffset,
+  estimateInitialKeyboardHeight,
   extractGesturePoint,
   finalizeNativeStroke,
   readNativeEnvEndpoint,
@@ -80,13 +79,6 @@ interface RNKeyboardEvent {
   endCoordinates?: {
     height?: number;
   };
-}
-
-interface PillTransitionState {
-  direction: 'arm' | 'disarm';
-  idlePos: NativePoint;
-  armedPos: NativePoint;
-  idleWidth: number;
 }
 
 interface RNAnimatedValue {
@@ -559,8 +551,6 @@ function NativeFeedbackOverlayInner({
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
-  const [pillTransition, setPillTransition] =
-    useState<PillTransitionState | null>(null);
 
   const isControlledActive = active !== undefined;
   const isArmed = isControlledActive ? Boolean(active) : uncontrolledArmed;
@@ -622,26 +612,36 @@ function NativeFeedbackOverlayInner({
     height: number;
   } | null>(null);
   const prevArmedPillRef = useRef<boolean>(armedPillActive);
-  const prevResolvedPillPosRef = useRef<NativePoint>(resolvedPillPos);
   const reduceMotionRef = useRef<boolean>(false);
-  const pillMorphAnimRef = useRef<RNAnimatedValue | null>(null);
+  const pillProgressAnimRef = useRef<RNAnimatedValue | null>(null);
   const pillMorphRunningRef = useRef<RNCompositeAnimation | null>(null);
-  const pillTransitionTokenRef = useRef<number>(0);
   const dockVisibleRef = useRef<boolean>(dockVisible);
   const dockAtTopRef = useRef<boolean>(dockAtTop);
-  const dockTranslateYAnimRef = useRef<RNAnimatedValue | null>(null);
+  const dockBottomAnimRef = useRef<RNAnimatedValue | null>(null);
   const dockOpacityAnimRef = useRef<RNAnimatedValue | null>(null);
   const dockAnimRef = useRef<RNCompositeAnimation | null>(null);
   const dockRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dockRevealedRef = useRef<boolean>(false);
-  const dockTargetLiftRef = useRef<number>(0);
+  const noteInputFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noteInputRef = useRef<{ focus?: () => void } | null>(null);
+  const lastKeyboardHeightRef = useRef<number>(0);
+  const dockTargetBottomRef = useRef<number>(
+    computeNativeDockBottomOffset(bottomOffset, 0, rn?.Platform.OS ?? 'unknown')
+  );
 
-  if (rn?.Animated && !pillMorphAnimRef.current) {
-    pillMorphAnimRef.current = new rn.Animated.Value(1);
+  if (rn?.Animated && !pillProgressAnimRef.current) {
+    pillProgressAnimRef.current = new rn.Animated.Value(
+      armedPillActive ? 1 : 0
+    );
   }
-  if (rn?.Animated && !dockTranslateYAnimRef.current) {
-    dockTranslateYAnimRef.current = new rn.Animated.Value(0);
+  if (rn?.Animated && !dockBottomAnimRef.current) {
+    const initialBase = computeNativeDockBottomOffset(
+      bottomOffset,
+      0,
+      rn.Platform.OS
+    );
+    dockBottomAnimRef.current = new rn.Animated.Value(initialBase);
     dockOpacityAnimRef.current = new rn.Animated.Value(0);
+    dockTargetBottomRef.current = initialBase;
   }
 
   strokesRef.current = strokes;
@@ -689,9 +689,6 @@ function NativeFeedbackOverlayInner({
     if (prevArmed === armedPillActive) return;
     prevArmedPillRef.current = armedPillActive;
 
-    const prevPos = prevResolvedPillPosRef.current;
-    let nextPos = resolvedPillPosRef.current;
-
     if (pillPositionRef.current) {
       const fromSize: NativeSize = prevArmed
         ? { width: PILL_ARMED_SIZE, height: PILL_ARMED_SIZE }
@@ -703,7 +700,7 @@ function NativeFeedbackOverlayInner({
         overlaySizeRef.current,
         screenRef.current
       );
-      nextPos = repositionPillForSizeChange(
+      const nextPos = repositionPillForSizeChange(
         pillPositionRef.current,
         fromSize,
         toSize,
@@ -714,22 +711,21 @@ function NativeFeedbackOverlayInner({
       setPillPosition(nextPos);
     }
 
-    const anim = pillMorphAnimRef.current;
+    const anim = pillProgressAnimRef.current;
     pillMorphRunningRef.current?.stop();
     pillMorphRunningRef.current = null;
-    pillTransitionTokenRef.current += 1;
-    const token = pillTransitionTokenRef.current;
 
-    // When leaving armed mode because the user drew a stroke, hide directly
-    // instead of playing the armed -> idle reverse morph.
+    if (!anim || !rn?.Animated) return;
+
+    const targetValue = armedPillActive ? 1 : 0;
+
+    // When leaving armed mode because the user drew a stroke (pill hides) or
+    // under reduced motion, snap immediately instead of animating.
     if (
-      !anim ||
-      !rn?.Animated ||
       reduceMotionRef.current ||
       (!armedPillActive && strokesRef.current.length > 0)
     ) {
-      anim?.setValue(1);
-      setPillTransition(null);
+      anim.setValue(targetValue);
       return;
     }
 
@@ -738,25 +734,8 @@ function NativeFeedbackOverlayInner({
         ? rn.Easing.bezier(0.22, 1, 0.36, 1)
         : undefined;
 
-    const transition: PillTransitionState = armedPillActive
-      ? {
-          direction: 'arm',
-          idlePos: prevPos,
-          armedPos: nextPos,
-          idleWidth: idlePillWidthRef.current,
-        }
-      : {
-          direction: 'disarm',
-          idlePos: nextPos,
-          armedPos: prevPos,
-          idleWidth: idlePillWidthRef.current,
-        };
-
-    anim.setValue(0);
-    setPillTransition(transition);
-
     const composite = rn.Animated.timing(anim, {
-      toValue: 1,
+      toValue: targetValue,
       duration: armedPillActive
         ? PILL_ARM_ANIM_DURATION_MS
         : PILL_DISARM_ANIM_DURATION_MS,
@@ -765,16 +744,11 @@ function NativeFeedbackOverlayInner({
     });
     pillMorphRunningRef.current = composite;
     composite.start((result) => {
-      if (result?.finished && pillTransitionTokenRef.current === token) {
+      if (result?.finished) {
         pillMorphRunningRef.current = null;
-        setPillTransition(null);
       }
     });
   }, [armedPillActive, rn]);
-
-  useEffect(() => {
-    prevResolvedPillPosRef.current = resolvedPillPos;
-  }, [resolvedPillPos]);
 
   useEffect(() => {
     return () => {
@@ -784,14 +758,32 @@ function NativeFeedbackOverlayInner({
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
       }
+      if (noteInputFocusTimerRef.current) {
+        clearTimeout(noteInputFocusTimerRef.current);
+        noteInputFocusTimerRef.current = null;
+      }
     };
   }, []);
 
-  const animateDockToKeyboard = useCallback(
-    (nextKeyboardHeight: number, eventDurationMs?: number) => {
-      const translateYAnim = dockTranslateYAnimRef.current;
-      const opacityAnim = dockOpacityAnimRef.current;
-      if (!dockVisibleRef.current || !rn?.Animated || !translateYAnim || !opacityAnim) {
+  const animateDockBottom = useCallback(
+    (targetBottom: number, eventDurationMs?: number) => {
+      const bottomAnim = dockBottomAnimRef.current;
+      if (!dockVisibleRef.current || !rn?.Animated || !bottomAnim || dockAtTopRef.current) {
+        return;
+      }
+      if (!shouldUpdateDockLift(dockTargetBottomRef.current, targetBottom)) {
+        return;
+      }
+      dockTargetBottomRef.current = targetBottom;
+      dockAnimRef.current?.stop();
+      dockAnimRef.current = null;
+
+      const duration = resolveDockAnimationDuration(
+        eventDurationMs,
+        reduceMotionRef.current
+      );
+      if (duration === 0) {
+        bottomAnim.setValue(targetBottom);
         return;
       }
 
@@ -799,101 +791,11 @@ function NativeFeedbackOverlayInner({
         typeof rn.Easing?.bezier === 'function'
           ? rn.Easing.bezier(0.22, 1, 0.36, 1)
           : undefined;
-      const duration = resolveDockAnimationDuration(
-        eventDurationMs,
-        reduceMotionRef.current
-      );
-
-      if (dockAtTopRef.current) {
-        if (dockRevealTimerRef.current) {
-          clearTimeout(dockRevealTimerRef.current);
-          dockRevealTimerRef.current = null;
-        }
-        dockAnimRef.current?.stop();
-        dockAnimRef.current = null;
-        dockTargetLiftRef.current = 0;
-        translateYAnim.setValue(0);
-        if (!dockRevealedRef.current) {
-          dockRevealedRef.current = true;
-          if (duration === 0) {
-            opacityAnim.setValue(1);
-          } else {
-            opacityAnim.setValue(0);
-            const anim = rn.Animated.timing(opacityAnim, {
-              toValue: 1,
-              duration: Math.min(duration, 180),
-              ...(easing ? { easing } : {}),
-              useNativeDriver: true,
-            });
-            dockAnimRef.current = anim;
-            anim.start();
-          }
-        }
-        return;
-      }
-
-      const { lift, translateY } = computeNativeDockLift(
-        bottomOffsetRef.current,
-        nextKeyboardHeight,
-        rn.Platform.OS
-      );
-
-      if (!dockRevealedRef.current) {
-        if (dockRevealTimerRef.current) {
-          clearTimeout(dockRevealTimerRef.current);
-          dockRevealTimerRef.current = null;
-        }
-        dockRevealedRef.current = true;
-        dockTargetLiftRef.current = lift;
-        dockAnimRef.current?.stop();
-        dockAnimRef.current = null;
-
-        if (duration === 0) {
-          translateYAnim.setValue(translateY);
-          opacityAnim.setValue(1);
-          return;
-        }
-
-        translateYAnim.setValue(translateY + NATIVE_DOCK_REVEAL_SLIDE_PX);
-        opacityAnim.setValue(0);
-        const composite = rn.Animated.parallel([
-          rn.Animated.timing(translateYAnim, {
-            toValue: translateY,
-            duration,
-            ...(easing ? { easing } : {}),
-            useNativeDriver: true,
-          }),
-          rn.Animated.timing(opacityAnim, {
-            toValue: 1,
-            duration: Math.min(duration, 200),
-            ...(easing ? { easing } : {}),
-            useNativeDriver: true,
-          }),
-        ]);
-        dockAnimRef.current = composite;
-        composite.start();
-        return;
-      }
-
-      if (!shouldUpdateDockLift(dockTargetLiftRef.current, lift)) {
-        return;
-      }
-
-      dockTargetLiftRef.current = lift;
-      dockAnimRef.current?.stop();
-      dockAnimRef.current = null;
-
-      if (duration === 0) {
-        translateYAnim.setValue(translateY);
-        opacityAnim.setValue(1);
-        return;
-      }
-
-      const anim = rn.Animated.timing(translateYAnim, {
-        toValue: translateY,
+      const anim = rn.Animated.timing(bottomAnim, {
+        toValue: targetBottom,
         duration,
         ...(easing ? { easing } : {}),
-        useNativeDriver: true,
+        useNativeDriver: false,
       });
       dockAnimRef.current = anim;
       anim.start();
@@ -901,60 +803,161 @@ function NativeFeedbackOverlayInner({
     [rn]
   );
 
-  useEffect(() => {
-    const translateYAnim = dockTranslateYAnimRef.current;
+  useLayoutEffect(() => {
+    const bottomAnim = dockBottomAnimRef.current;
     const opacityAnim = dockOpacityAnimRef.current;
-    if (!rn?.Animated || !translateYAnim || !opacityAnim) return;
+    if (!rn?.Animated || !bottomAnim || !opacityAnim) return;
 
     if (!dockVisible) {
       if (dockRevealTimerRef.current) {
         clearTimeout(dockRevealTimerRef.current);
         dockRevealTimerRef.current = null;
       }
+      if (noteInputFocusTimerRef.current) {
+        clearTimeout(noteInputFocusTimerRef.current);
+        noteInputFocusTimerRef.current = null;
+      }
       dockAnimRef.current?.stop();
       dockAnimRef.current = null;
-      dockRevealedRef.current = false;
-      dockTargetLiftRef.current = 0;
-      translateYAnim.setValue(0);
+      const baseBottom = computeNativeDockBottomOffset(
+        bottomOffsetRef.current,
+        0,
+        rn.Platform.OS
+      );
+      dockTargetBottomRef.current = baseBottom;
+      bottomAnim.setValue(baseBottom);
       opacityAnim.setValue(0);
       return;
     }
 
-    if (dockAtTop || keyboardHeightRef.current > 0 || reduceMotionRef.current) {
-      animateDockToKeyboard(keyboardHeightRef.current);
+    const easing =
+      typeof rn.Easing?.bezier === 'function'
+        ? rn.Easing.bezier(0.22, 1, 0.36, 1)
+        : undefined;
+
+    if (dockAtTop) {
+      opacityAnim.setValue(reduceMotionRef.current ? 1 : 0);
+      if (!reduceMotionRef.current) {
+        rn.Animated.timing(opacityAnim, {
+          toValue: 1,
+          duration: 180,
+          ...(easing ? { easing } : {}),
+          useNativeDriver: false,
+        }).start();
+      }
+      noteInputFocusTimerRef.current = setTimeout(() => {
+        noteInputFocusTimerRef.current = null;
+        noteInputRef.current?.focus?.();
+      }, 16);
       return;
     }
 
-    // Hold dock invisible briefly while autoFocus summons the soft keyboard so
-    // it glides directly into its lifted position instead of flashing at the
-    // bottom and jumping up. Fall back cleanly if no keyboard opens.
-    if (!dockRevealedRef.current && !dockRevealTimerRef.current) {
-      translateYAnim.setValue(0);
+    // Pre-position the dock's layout `bottom` above the expected keyboard
+    // height BEFORE focusing TextInput so Android's adjustPan never shifts
+    // the app content or double-lifts the dock to the top of the screen.
+    const initialKeyboard =
+      keyboardHeightRef.current > 0
+        ? keyboardHeightRef.current
+        : estimateInitialKeyboardHeight(
+            screenRef.current.height,
+            lastKeyboardHeightRef.current
+          );
+    const initialBottom = computeNativeDockBottomOffset(
+      bottomOffsetRef.current,
+      initialKeyboard,
+      rn.Platform.OS
+    );
+    dockTargetBottomRef.current = initialBottom;
+    bottomAnim.setValue(initialBottom);
+
+    if (reduceMotionRef.current) {
+      opacityAnim.setValue(1);
+    } else {
       opacityAnim.setValue(0);
+      rn.Animated.timing(opacityAnim, {
+        toValue: 1,
+        duration: 180,
+        ...(easing ? { easing } : {}),
+        useNativeDriver: false,
+      }).start();
+    }
+
+    // Focus after layout commits at the pre-lifted position so Android sees
+    // the EditText already clear of the keyboard.
+    noteInputFocusTimerRef.current = setTimeout(() => {
+      noteInputFocusTimerRef.current = null;
+      noteInputRef.current?.focus?.();
+    }, 32);
+
+    // If no soft keyboard opens (e.g. hardware keyboard), settle cleanly back
+    // to the resting bottom position.
+    if (keyboardHeightRef.current === 0) {
       dockRevealTimerRef.current = setTimeout(() => {
         dockRevealTimerRef.current = null;
-        if (dockVisibleRef.current && !dockRevealedRef.current) {
-          animateDockToKeyboard(keyboardHeightRef.current);
+        if (dockVisibleRef.current && keyboardHeightRef.current === 0) {
+          const baseBottom = computeNativeDockBottomOffset(
+            bottomOffsetRef.current,
+            0,
+            rn.Platform.OS
+          );
+          animateDockBottom(baseBottom);
         }
       }, NATIVE_DOCK_REVEAL_FALLBACK_MS);
     }
-  }, [animateDockToKeyboard, bottomOffset, dockAtTop, dockVisible, rn]);
+  }, [animateDockBottom, dockAtTop, dockVisible, rn]);
+
+  useEffect(() => {
+    if (!dockVisible || dockAtTop || !rn) return;
+    const targetBottom = computeNativeDockBottomOffset(
+      bottomOffset,
+      keyboardHeightRef.current > 0
+        ? keyboardHeightRef.current
+        : dockRevealTimerRef.current
+          ? estimateInitialKeyboardHeight(
+              screenRef.current.height,
+              lastKeyboardHeightRef.current
+            )
+          : 0,
+      rn.Platform.OS
+    );
+    animateDockBottom(targetBottom);
+  }, [animateDockBottom, bottomOffset, dockAtTop, dockVisible, rn]);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
 
   const setArmed = useCallback(
     (next: boolean) => {
       if (next === isArmedRef.current) return;
+      if (next) {
+        dismissToast();
+      }
       if (!isControlledActive) {
         setUncontrolledArmed(next);
       }
       onActiveChange?.(next);
     },
-    [isControlledActive, onActiveChange]
+    [dismissToast, isControlledActive, onActiveChange]
   );
+
+  useEffect(() => {
+    if (isArmed) {
+      dismissToast();
+    }
+  }, [dismissToast, isArmed]);
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 4500);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 4500);
   }, []);
 
   useEffect(() => {
@@ -986,36 +989,53 @@ function NativeFeedbackOverlayInner({
       const h = e?.endCoordinates?.height;
       const nextHeight =
         typeof h === 'number' && Number.isFinite(h) ? Math.max(0, h) : 0;
+      if (nextHeight > 0) {
+        lastKeyboardHeightRef.current = nextHeight;
+      }
+      if (dockRevealTimerRef.current) {
+        clearTimeout(dockRevealTimerRef.current);
+        dockRevealTimerRef.current = null;
+      }
       keyboardHeightRef.current = nextHeight;
       setKeyboardHeight((prev) =>
         Math.abs(prev - nextHeight) >= 1 ? nextHeight : prev
       );
-      animateDockToKeyboard(nextHeight, e?.duration);
+      const nextBottom = computeNativeDockBottomOffset(
+        bottomOffsetRef.current,
+        nextHeight,
+        rn.Platform.OS
+      );
+      animateDockBottom(nextBottom, e?.duration);
       if (nextHeight > 0) {
         console.log(
           '[circle-to-fix] keyboard show ' +
             JSON.stringify({
               platform: rn.Platform.OS,
               keyboardHeight: nextHeight,
-              dockBottom: computeNativeDockBottomOffset(
-                bottomOffsetRef.current,
-                nextHeight,
-                rn.Platform.OS
-              ),
+              dockBottom: nextBottom,
             })
         );
       }
     });
     const hideSub = rn.Keyboard.addListener(hideEvent, (e) => {
+      if (dockRevealTimerRef.current) {
+        clearTimeout(dockRevealTimerRef.current);
+        dockRevealTimerRef.current = null;
+      }
       keyboardHeightRef.current = 0;
       setKeyboardHeight((prev) => (prev === 0 ? prev : 0));
-      animateDockToKeyboard(0, e?.duration);
+      const baseBottom = computeNativeDockBottomOffset(
+        bottomOffsetRef.current,
+        0,
+        rn.Platform.OS
+      );
+      animateDockBottom(baseBottom, e?.duration);
     });
     return () => {
       showSub?.remove?.();
       hideSub?.remove?.();
     };
-  }, [animateDockToKeyboard, rn]);
+  }, [animateDockBottom, rn]);
 
   const clearAll = useCallback(() => {
     setStrokes([]);
@@ -1025,12 +1045,16 @@ function NativeFeedbackOverlayInner({
     rn?.Keyboard.dismiss();
   }, [rn, setArmed]);
 
-  const startStroke = useCallback((pt: NativePoint | null) => {
-    if (!pt) return;
-    const next: NativeStroke = [pt];
-    activeStrokeRef.current = next;
-    setActiveStroke(next);
-  }, []);
+  const startStroke = useCallback(
+    (pt: NativePoint | null) => {
+      if (!pt) return;
+      dismissToast();
+      const next: NativeStroke = [pt];
+      activeStrokeRef.current = next;
+      setActiveStroke(next);
+    },
+    [dismissToast]
+  );
 
   const extendStroke = useCallback((pt: NativePoint | null) => {
     if (!pt) return;
@@ -1151,12 +1175,6 @@ function NativeFeedbackOverlayInner({
   }, []);
 
   const handlePillDragStart = useCallback(() => {
-    if (pillMorphRunningRef.current) {
-      pillMorphRunningRef.current.stop();
-      pillMorphRunningRef.current = null;
-    }
-    pillTransitionTokenRef.current += 1;
-    setPillTransition(null);
     const box = resolveSafeOverlaySize(
       overlaySizeRef.current,
       screenRef.current
@@ -1491,11 +1509,6 @@ function NativeFeedbackOverlayInner({
     keyboardHeight,
     rn.Platform.OS
   );
-  const baseDockBottom = computeNativeDockBottomOffset(
-    bottomOffset,
-    0,
-    rn.Platform.OS
-  );
 
   const pillAnchorStyle = {
     position: 'absolute' as const,
@@ -1531,7 +1544,7 @@ function NativeFeedbackOverlayInner({
     height: PILL_HEIGHT,
     flexDirection: 'row' as const,
     alignItems: 'center' as const,
-    justifyContent: 'center' as const,
+    justifyContent: 'flex-start' as const,
     gap: 7,
     backgroundColor: 'rgba(14, 14, 18, 0.92)',
     borderWidth: 1,
@@ -1550,10 +1563,58 @@ function NativeFeedbackOverlayInner({
     : idlePillVisualStyle;
 
   const AnimatedView = rn.Animated?.View;
-  const morphAnim = pillMorphAnimRef.current;
-  const isPillTransitioning = Boolean(
-    showCornerPill && pillTransition && AnimatedView && morphAnim
+  const pillProgressAnim = pillProgressAnimRef.current;
+  const useAnimatedPillLayer = Boolean(
+    showCornerPill && AnimatedView && pillProgressAnim
   );
+
+  // Stable idle & armed anchor coordinates for the single persistent animated
+  // pill layer so tapping arm/disarm never jumps coordinates or remounts
+  // Animated.View nodes mid-transition.
+  const idleSizeForMorph: NativeSize = {
+    width: idlePillWidth,
+    height: PILL_HEIGHT,
+  };
+  const armedSizeForMorph: NativeSize = {
+    width: PILL_ARMED_SIZE,
+    height: PILL_ARMED_SIZE,
+  };
+  const anchorIdlePos: NativePoint = armedPillActive
+    ? pillPosition
+      ? repositionPillForSizeChange(
+          resolvedPillPos,
+          armedSizeForMorph,
+          idleSizeForMorph,
+          layoutBox,
+          bottomOffset,
+          pillSafeTop
+        )
+      : computeDefaultPillPosition(
+          layoutBox,
+          idleSizeForMorph,
+          touchTriggerPosition,
+          bottomOffset,
+          pillSafeTop
+        )
+    : resolvedPillPos;
+  const anchorArmedPos: NativePoint = armedPillActive
+    ? resolvedPillPos
+    : pillPosition
+      ? repositionPillForSizeChange(
+          resolvedPillPos,
+          idleSizeForMorph,
+          armedSizeForMorph,
+          layoutBox,
+          bottomOffset,
+          pillSafeTop
+        )
+      : computeDefaultPillPosition(
+          layoutBox,
+          armedSizeForMorph,
+          touchTriggerPosition,
+          bottomOffset,
+          pillSafeTop
+        );
 
   const pillVisualContent = armedPillActive ? (
     <Text
@@ -1610,114 +1671,117 @@ function NativeFeedbackOverlayInner({
           : {})}
       style={pillTouchTargetStyle}
     >
-      <View
-        style={
-          isPillTransitioning
-            ? [pillVisualStyle, { opacity: 0 }]
-            : pillVisualStyle
-        }
-      >
-        {pillVisualContent}
-      </View>
+      {useAnimatedPillLayer ? null : (
+        <View style={pillVisualStyle}>{pillVisualContent}</View>
+      )}
     </View>
   ) : null;
 
-  const pillTransitionLayer = (() => {
-    if (!isPillTransitioning || !pillTransition || !AnimatedView || !morphAnim) {
+  const pillVisualLayer = (() => {
+    if (!useAnimatedPillLayer || !AnimatedView || !pillProgressAnim) {
       return null;
     }
-    const isArm = pillTransition.direction === 'arm';
-    const originX = computePillMorphOriginOffset(
-      pillTransition.idlePos,
-      pillTransition.armedPos
-    );
+    const originX = computePillMorphOriginOffset(anchorIdlePos, anchorArmedPos);
     const originY = Math.max(
       -64,
-      Math.min(
-        64,
-        Math.round(pillTransition.idlePos.y - pillTransition.armedPos.y)
-      )
+      Math.min(64, Math.round(anchorIdlePos.y - anchorArmedPos.y))
     );
     const ringStartScale = PILL_IDLE_RING_SIZE / PILL_ARMED_SIZE;
 
     const idleShellStyle = {
       position: 'absolute' as const,
-      left: pillTransition.idlePos.x,
-      top: pillTransition.idlePos.y,
+      left: anchorIdlePos.x,
+      top: anchorIdlePos.y,
+      zIndex: 1,
       ...idlePillVisualStyle,
-      width: pillTransition.idleWidth,
-      opacity: isArm
-        ? morphAnim.interpolate({
-            inputRange: [0, 0.55, 1],
-            outputRange: [1, 0, 0],
-          })
-        : morphAnim.interpolate({
-            inputRange: [0, 0.35, 1],
-            outputRange: [0, 0.5, 1],
-          }),
-      transform: [
-        {
-          scale: isArm
-            ? morphAnim.interpolate({
-                inputRange: [0, 0.55, 1],
-                outputRange: [1, 0.92, 0.92],
-              })
-            : morphAnim.interpolate({
-                inputRange: [0, 1],
-                outputRange: [0.94, 1],
-              }),
-        },
-      ],
+      opacity: pillProgressAnim.interpolate({
+        inputRange: [0, 0.6, 1],
+        outputRange: [1, 0, 0],
+        extrapolate: 'clamp',
+      }),
     };
 
     const growingCircleStyle = {
       position: 'absolute' as const,
-      left: pillTransition.armedPos.x,
-      top: pillTransition.armedPos.y,
-      ...armedChipVisualStyle,
+      left: anchorArmedPos.x,
+      top: anchorArmedPos.y,
+      zIndex: 2,
+      elevation: 11,
+      width: PILL_ARMED_SIZE,
+      height: PILL_ARMED_SIZE,
+      borderRadius: PILL_ARMED_SIZE / 2,
+      alignItems: 'center' as const,
+      justifyContent: 'center' as const,
+      borderWidth: 2,
+      borderColor: '#FF2D55',
       transform: [
         {
-          translateX: morphAnim.interpolate({
+          translateX: pillProgressAnim.interpolate({
             inputRange: [0, 1],
-            outputRange: isArm ? [originX, 0] : [0, originX],
+            outputRange: [originX, 0],
+            extrapolate: 'clamp',
           }),
         },
         {
-          translateY: morphAnim.interpolate({
+          translateY: pillProgressAnim.interpolate({
             inputRange: [0, 1],
-            outputRange: isArm ? [originY, 0] : [0, originY],
+            outputRange: [originY, 0],
+            extrapolate: 'clamp',
           }),
         },
         {
-          scale: morphAnim.interpolate({
+          scale: pillProgressAnim.interpolate({
             inputRange: [0, 1],
-            outputRange: isArm ? [ringStartScale, 1] : [1, ringStartScale],
+            outputRange: [ringStartScale, 1],
+            extrapolate: 'clamp',
           }),
         },
       ],
     };
 
+    const armedFillStyle = {
+      ...StyleSheet.absoluteFillObject,
+      borderRadius: PILL_ARMED_SIZE / 2,
+      backgroundColor: 'rgba(14, 14, 18, 0.94)',
+      shadowColor: '#000000',
+      shadowOpacity: 0.5,
+      shadowRadius: 12,
+      shadowOffset: { width: 0, height: 6 },
+      elevation: 12,
+      opacity: pillProgressAnim.interpolate({
+        inputRange: [0, 0.35, 1],
+        outputRange: [0, 1, 1],
+        extrapolate: 'clamp',
+      }),
+    };
+
+    // Keeps the red ring visually ~2.2px thick at scale = 14/44 and fades out
+    // smoothly as the crisp 2px armed chip border takes over.
+    const idleRingWeightOverlayStyle = {
+      ...StyleSheet.absoluteFillObject,
+      borderRadius: PILL_ARMED_SIZE / 2,
+      borderWidth: 5,
+      borderColor: '#FF2D55',
+      opacity: pillProgressAnim.interpolate({
+        inputRange: [0, 0.5, 1],
+        outputRange: [1, 0, 0],
+        extrapolate: 'clamp',
+      }),
+    };
+
     const xGlyphStyle = {
-      opacity: isArm
-        ? morphAnim.interpolate({
-            inputRange: [0, 0.25, 1],
-            outputRange: [0, 0, 1],
-          })
-        : morphAnim.interpolate({
-            inputRange: [0, 0.45, 1],
-            outputRange: [1, 0, 0],
-          }),
+      opacity: pillProgressAnim.interpolate({
+        inputRange: [0, 0.35, 1],
+        outputRange: [0, 0, 1],
+        extrapolate: 'clamp',
+      }),
       transform: [
         {
-          scale: isArm
-            ? morphAnim.interpolate({
-                inputRange: [0, 0.25, 1],
-                outputRange: [0.7, 0.7, 1],
-              })
-            : morphAnim.interpolate({
-                inputRange: [0, 0.45, 1],
-                outputRange: [1, 0.7, 0.7],
-              }),
+          scale: pillProgressAnim.interpolate({
+            inputRange: [0, 0.35, 1],
+            outputRange: [0.7, 0.7, 1],
+            extrapolate: 'clamp',
+          }),
         },
       ],
     };
@@ -1744,6 +1808,8 @@ function NativeFeedbackOverlayInner({
           </Text>
         </AnimatedView>
         <AnimatedView style={growingCircleStyle}>
+          <AnimatedView style={armedFillStyle} />
+          <AnimatedView style={idleRingWeightOverlayStyle} />
           <AnimatedView style={xGlyphStyle}>
             <Text
               allowFontScaling={false}
@@ -1762,10 +1828,10 @@ function NativeFeedbackOverlayInner({
     );
   })();
 
-  const dockTranslateYAnim = dockTranslateYAnimRef.current;
+  const dockBottomAnim = dockBottomAnimRef.current;
   const dockOpacityAnim = dockOpacityAnimRef.current;
   const canAnimateDock = Boolean(
-    AnimatedView && dockTranslateYAnim && dockOpacityAnim
+    AnimatedView && dockBottomAnim && dockOpacityAnim
   );
   const DockContainer =
     canAnimateDock && AnimatedView ? AnimatedView : View;
@@ -1775,11 +1841,8 @@ function NativeFeedbackOverlayInner({
     right: 16,
     ...(dockAtTop
       ? { top: 48 }
-      : canAnimateDock && dockTranslateYAnim
-        ? {
-            bottom: baseDockBottom,
-            transform: [{ translateY: dockTranslateYAnim }],
-          }
+      : canAnimateDock && dockBottomAnim
+        ? { bottom: dockBottomAnim }
         : { bottom: dockBottom }),
     ...(canAnimateDock && dockOpacityAnim ? { opacity: dockOpacityAnim } : {}),
     backgroundColor: 'rgba(14, 14, 18, 0.96)',
@@ -1794,6 +1857,12 @@ function NativeFeedbackOverlayInner({
     shadowOffset: { width: 0, height: 10 },
     elevation: 14,
   };
+
+  const maxToastBottom = Math.max(26, windowBox.height - pillSafeTop - 64);
+  const toastBottom =
+    hasStrokes && !dockAtTop
+      ? Math.min(dockBottom + 132, maxToastBottom)
+      : Math.max(0, Math.round(bottomOffset)) + 26;
 
   return (
     <View
@@ -1902,6 +1971,11 @@ function NativeFeedbackOverlayInner({
         </View>
       )}
 
+      {/* Persistent non-interactive pill visual layer so idle <-> armed morph
+          runs on already-attached native Animated nodes with zero mount flicker
+          and zero Android clipping outside the 44pt touch target. */}
+      {pillVisualLayer}
+
       {/* Draggable floating Circle pill / compact ✕ Cancel chip (hidden during capture).
           Outer View owns position:'absolute' and onLayout so RNGH v3's host
           GestureDetector wraps an in-flow sized View and matches its hit rect. */}
@@ -1950,21 +2024,31 @@ function NativeFeedbackOverlayInner({
         </View>
       )}
 
-      {/* Non-interactive morph overlay during idle <-> armed transition so the
-          wide pill fades out in place while the red ring grows smoothly to the
-          44pt armed chip without ever being clipped by the 44pt touch target. */}
-      {pillTransitionLayer}
-
       {/* Floating note dock once at least one circle is drawn (hidden during capture) */}
       {dockVisible && (
         <DockContainer style={dockContainerStyle}>
           <TextInput
+            ref={noteInputRef}
             value={note}
             onChangeText={setNote}
+            onFocus={() => {
+              if (!dockAtTop && keyboardHeightRef.current === 0 && rn) {
+                const est = estimateInitialKeyboardHeight(
+                  screenRef.current.height,
+                  lastKeyboardHeightRef.current
+                );
+                animateDockBottom(
+                  computeNativeDockBottomOffset(
+                    bottomOffsetRef.current,
+                    est,
+                    rn.Platform.OS
+                  )
+                );
+              }
+            }}
             placeholder="What should change?"
             placeholderTextColor="rgba(255, 255, 255, 0.45)"
             multiline
-            autoFocus
             editable={!saving}
             style={{
               backgroundColor: 'rgba(255, 255, 255, 0.08)',
@@ -2085,7 +2169,7 @@ function NativeFeedbackOverlayInner({
             position: 'absolute',
             left: 16,
             right: 16,
-            bottom: hasStrokes && !dockAtTop ? dockBottom + 132 : Math.max(0, Math.round(bottomOffset)) + 26,
+            bottom: toastBottom,
             alignItems: 'center',
           }}
         >

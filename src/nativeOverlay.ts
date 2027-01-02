@@ -99,14 +99,14 @@ export const PILL_IDLE_DEFAULT_WIDTH = 96;
 export const PILL_IDLE_RING_SIZE = 14;
 export const PILL_IDLE_RING_CENTER_X = 19;
 export const PILL_ARMED_SIZE = 44;
-export const PILL_ARM_ANIM_DURATION_MS = 220;
+export const PILL_ARM_ANIM_DURATION_MS = 240;
 export const PILL_DISARM_ANIM_DURATION_MS = 200;
 export const PILL_DRAG_SLOP_PX = 8;
 export const MAX_OVERLAY_SCREEN_RATIO = 1.5;
 export const NATIVE_DOCK_KEYBOARD_GAP = 24;
 export const NATIVE_DOCK_ANDROID_KEYBOARD_CUSHION = 24;
 export const NATIVE_DOCK_ANIM_DURATION_MS = 220;
-export const NATIVE_DOCK_REVEAL_FALLBACK_MS = 260;
+export const NATIVE_DOCK_REVEAL_FALLBACK_MS = 350;
 export const NATIVE_DOCK_REVEAL_SLIDE_PX = 20;
 
 export interface ViewShotModuleLike {
@@ -531,6 +531,28 @@ export function resolveDockAnimationDuration(
     return Math.round(Math.min(260, Math.max(180, eventDurationMs)));
   }
   return NATIVE_DOCK_ANIM_DURATION_MS;
+}
+
+/**
+ * Estimates the initial software keyboard height before the first
+ * `keyboardDidShow` / `keyboardWillShow` event so the note dock can be
+ * pre-positioned above the keyboard in layout coordinates before `TextInput`
+ * focuses — preventing Android `adjustPan` from shifting the app content or
+ * double-lifting the dock. Reuses `lastKnownKeyboardHeight` once observed.
+ */
+export function estimateInitialKeyboardHeight(
+  screenHeight: number,
+  lastKnownKeyboardHeight: number = 0
+): number {
+  if (
+    Number.isFinite(lastKnownKeyboardHeight) &&
+    lastKnownKeyboardHeight > 0
+  ) {
+    return Math.round(lastKnownKeyboardHeight);
+  }
+  const safeHeight =
+    Number.isFinite(screenHeight) && screenHeight > 0 ? screenHeight : 844;
+  return Math.round(Math.min(360, Math.max(280, safeHeight * 0.36)));
 }
 
 /**
